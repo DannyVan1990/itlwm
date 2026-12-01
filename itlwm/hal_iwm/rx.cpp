@@ -1012,6 +1012,7 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
     }
     m0 = data->m;
     while (m0 && offset + minsz < IWM_RBUF_SIZE) {
+        handled = 1;
         pkt = (struct iwm_rx_packet *)((uint8_t*)mbuf_data(m0) + offset);
         qid = pkt->hdr.qid;
         idx = pkt->hdr.idx;
@@ -1041,6 +1042,8 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
                 break;
                 
             case IWM_REPLY_RX_MPDU_CMD: {
+                ++sc->sc_ic.ic_wcl_diag_rx_mpdu;
+
                 size_t maxlen = IWM_RBUF_SIZE - offset - minsz;
                 nextoff = offset +
                 roundup(len, IWM_FH_RSCSR_FRAME_ALIGN);
@@ -1167,6 +1170,7 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
                 SYNC_RESP_STRUCT(stats, pkt, struct iwm_notif_statistics *);
                 memcpy(&sc->sc_stats, stats, sizeof(sc->sc_stats));
                 sc->sc_noise = iwm_get_noise(&stats->rx.general);
+                XYLog("%s: IWM STATISTICS_NOTIFICATION sc_noise=%d", __FUNCTION__, sc->sc_noise);
                 break;
             }
                 
@@ -1261,12 +1265,19 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
             case IWM_SCAN_OFFLOAD_COMPLETE: {
                 struct iwm_periodic_scan_complete *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_periodic_scan_complete *);
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+                XYLog("%s: RX scan complete: OFFLOAD\n", DEVNAME(sc));
+                XYLog("%s: scan diag: RX IWM_SCAN_OFFLOAD_COMPLETE\n", DEVNAME(sc));
+#endif
                 break;
             }
                 
             case IWM_SCAN_ITERATION_COMPLETE: {
                 struct iwm_lmac_scan_complete_notif *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_lmac_scan_complete_notif *);
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+                XYLog("%s: RX scan complete: LMAC_ITERATION\n", DEVNAME(sc));
+#endif
                 iwm_endscan(sc);
                 break;
             }
@@ -1274,6 +1285,24 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
             case IWM_SCAN_COMPLETE_UMAC: {
                 struct iwm_umac_scan_complete *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_umac_scan_complete *);
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+                XYLog("%s: RX scan complete: UMAC status=%u\n", DEVNAME(sc), unsigned(notif->status));
+#endif
+                if (notif->status == IWM_SCAN_OFFLOAD_ABORTED && fScanAbortPending) {
+                    fScanAbortPending = false;
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+                    XYLog("%s: scan diag: ignoring aborted IWM_SCAN_COMPLETE_UMAC\n", DEVNAME(sc));
+#endif
+                    break;
+                }
+                fScanAbortPending = false;
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+                XYLog("%s: scan diag: RX IWM_SCAN_COMPLETE_UMAC mpduAtDone=%llu qid=%u idx=%u offset=%u\n",
+                      DEVNAME(sc),
+                      (unsigned long long)sc->sc_ic.ic_wcl_diag_rx_mpdu,
+                      unsigned(pkt->hdr.qid), unsigned(pkt->hdr.idx),
+                      unsigned(offset));
+#endif
                 iwm_endscan(sc);
                 break;
             }
@@ -1281,6 +1310,10 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
             case IWM_SCAN_ITERATION_COMPLETE_UMAC: {
                 struct iwm_umac_scan_iter_complete_notif *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_umac_scan_iter_complete_notif *);
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+                XYLog("%s: RX scan complete: UMAC_ITERATION\n", DEVNAME(sc));
+                XYLog("%s: scan diag: RX IWM_SCAN_ITERATION_COMPLETE_UMAC\n", DEVNAME(sc));
+#endif
                 iwm_endscan(sc);
                 break;
             }
@@ -1350,7 +1383,7 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
          * For example, uCode issues IWM_REPLY_RX when it sends a
          * received frame to the driver.
          */
-        if (handled && !(qid & (1 << 7))) {
+        if (!(qid & (1 << 7)) && (handled || (qid & ~0x80) == sc->cmdqid)) {
             iwm_cmd_done(sc, qid, idx, code);
         }
         

@@ -98,6 +98,8 @@ public:
     
     //driver controller
     virtual void clearScanningFlags() override;
+    virtual bool isScanning() override;
+    virtual int abortScan() override;
     
     virtual IOReturn setMulticastList(IOEthernetAddress *addr, int count) override;
     
@@ -445,6 +447,7 @@ public:
     IOPCIDevice *pciNub;
     struct pci_attach_args pci;
     struct iwm_softc com;
+    bool fScanAbortPending;
 };
 
 #endif /* ItlIwm_hpp */

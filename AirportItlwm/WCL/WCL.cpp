@@ -15,7 +15,61 @@
 #include <net80211/ieee80211_ioctl.h>
 #include <net80211/ieee80211_priv.h>
 
+
 extern IOCommandGate *_fCommandGate;
+
+// WCL diagnostic helpers: no heap allocation.
+static uint32_t wclDiagHash(const uint8_t *data, size_t length)
+{
+    uint32_t hash = 2166136261u;
+    if (!data)
+        return 0;
+    for (size_t i = 0; i < length; ++i) {
+        hash ^= data[i];
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+static void wclDiagHex(const uint8_t *data, size_t length,
+                       char *output, size_t outputSize)
+{
+    static const char digits[] = "0123456789abcdef";
+    if (!output || !outputSize)
+        return;
+    size_t count = 0;
+    while (count < length && count < (outputSize - 1) / 3) {
+        output[count * 3] = digits[data[count] >> 4];
+        output[count * 3 + 1] = digits[data[count] & 0x0f];
+        output[count * 3 + 2] = ' ';
+        ++count;
+    }
+    size_t end = count ? count * 3 - 1 : 0;
+    output[end] = '\0';
+}
+
+static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, ieLength) == 0,
+              "WCL ieLength offset");
+static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, channelSpec) == 4,
+              "WCL channelSpec offset");
+static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, ssid) == 6,
+              "WCL SSID offset");
+static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, bssid) == 41,
+              "WCL BSSID offset");
+static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, rssi) == 48,
+              "WCL RSSI offset");
+#if !defined(__IO80211_TARGET) || __IO80211_TARGET != __MAC_15_2
+static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, flags) == 64,
+              "WCL flags offset");
+static_assert(sizeof(AirportWCL::BeaconMetadata) == 68,
+              "WCL metadata size");
+#else
+static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, flags) == 60,
+              "WCL flags offset");
+static_assert(sizeof(AirportWCL::BeaconMetadata) == 64,
+              "WCL metadata size");
+#endif
+
 
 struct AirportItlwmSkywalkInterface::CountryUpdate {
     AirportItlwmSkywalkInterface *interface;
@@ -98,10 +152,14 @@ void AirportItlwmSkywalkInterface::stopWCL()
     if (scanSource)
         scanSource->cancelTimeout();
     scanPending = joinPending = false;
+    scanCompleted = false;
+    scanSkipCompletion = false;
+    scanStartTimeNs = 0;
     joinDeferred = false;
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     if (fHalService) {
         ieee80211com *ic = fHalService->get80211Controller();
+        ic->ic_flags &= ~IEEE80211_F_BGSCAN;
         ic->ic_wcl_join_requested = false;
         ic->ic_wcl_scan_requested = false;
         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
@@ -112,6 +170,8 @@ IOReturn AirportItlwmSkywalkInterface::stopWCLGated(
     OSObject *, void *arg, void *, void *, void *)
 {
     auto self = static_cast<AirportItlwmSkywalkInterface *>(arg);
+    if (self->scanPending)
+        self->finishWCLScan(kIOReturnAborted);
     self->portAuthorized = false;
     self->updateWCLLinkQuality(true);
     self->wclStopping = true;
@@ -199,6 +259,13 @@ IOReturn AirportItlwmSkywalkInterface::wclCommand(OSObject *, void *a0, void *a1
             memcpy(a2, self->wclBssInfo, sizeof(self->wclBssInfo));
             return kIOReturnSuccess;
         case 4:
+            if (self->fHalService && self->fHalService->getDriverController())
+                self->fHalService->getDriverController()->abortScan();
+            if (self->fHalService && self->fHalService->get80211Controller()) {
+                self->fHalService->get80211Controller()->ic_flags &= ~IEEE80211_F_BGSCAN;
+                self->fHalService->get80211Controller()->ic_wcl_scan_requested = false;
+            }
+            self->scanStartTimeNs = 0;
             self->finishWCLScan(kIOReturnAborted);
             return kIOReturnSuccess;
     }
@@ -234,68 +301,323 @@ IOReturn AirportItlwmSkywalkInterface::setWCL_LEAVE_NETWORK(apple80211_leave_net
     return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(3));
 }
 
+static uint64_t wclMonotonicTimeNs()
+{
+    uint64_t now = 0, ns = 0;
+    clock_get_uptime(&now);
+    absolutetime_to_nanoseconds(now, &ns);
+    return ns;
+}
+
+static constexpr uint64_t kWCLScanStaleTimeoutNs = 10ULL * NSEC_PER_SEC;
+
+bool AirportItlwmSkywalkInterface::recoverStaleWCLScan(struct ieee80211com *ic)
+{
+    if (!ic)
+        return false;
+    const bool bgscan = (ic->ic_flags & IEEE80211_F_BGSCAN) != 0;
+    if (!scanPending && !bgscan)
+        return false;
+
+    const uint64_t nowNs = wclMonotonicTimeNs();
+    if (scanStartTimeNs == 0) {
+        // Externally started bgscan (or missing timestamp): start tracking its age now,
+        // unless firmware is not even scanning (orphaned IEEE80211_F_BGSCAN).
+        if (!scanPending && bgscan && fHalService &&
+            fHalService->getDriverController() &&
+            !fHalService->getDriverController()->isScanning()) {
+            XYLog("[WCL-SELFHEAL] clearing orphaned IEEE80211_F_BGSCAN state=%d\n",
+                  int(ic->ic_state));
+            ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+            ic->ic_wcl_scan_requested = false;
+            return true;
+        }
+        scanStartTimeNs = nowNs;
+        return false;
+    }
+
+    if (nowNs <= scanStartTimeNs || (nowNs - scanStartTimeNs) < kWCLScanStaleTimeoutNs)
+        return false;
+
+    const uint64_t elapsedMs = (nowNs - scanStartTimeNs) / NSEC_PER_MSEC;
+    XYLog("[WCL-SELFHEAL] stale scan detected elapsed=%llums pending=%d bgscan=%d state=%d; forcing abort and reset\n",
+          static_cast<unsigned long long>(elapsedMs),
+          scanPending ? 1 : 0, bgscan ? 1 : 0, int(ic->ic_state));
+
+    if (fHalService && fHalService->getDriverController())
+        fHalService->getDriverController()->abortScan();
+    ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+    ic->ic_wcl_scan_requested = false;
+    scanPending = false;
+    scanCompleted = false;
+    scanSkipCompletion = false;
+    scanStartTimeNs = 0;
+    if (scanSource)
+        scanSource->cancelTimeout();
+    return true;
+}
+
 IOReturn AirportItlwmSkywalkInterface::beginWCLScan(apple80211ScanRequest *request)
 {
     AirportWCL::ScanRequest scan;
-    if (!AirportWCL::decodeScan(request, 0x1550, scan))
+    if (!AirportWCL::decodeScan(request, 0x1550, scan)) {
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+        XYLog("%s scan diag reject: reason=decodeScan status=%d\n",
+              __FUNCTION__, int(kIOReturnBadArgument));
+#endif
         return kIOReturnBadArgument;
+    }
     ieee80211com *ic = fHalService->get80211Controller();
-    if (!(ic->ic_if.if_flags & IFF_RUNNING))
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    XYLog("WCL scan state: ic_state=%d isScanning=%d BGSCAN=%d scan.type=%d scan.ssidLength=%d\n", ic->ic_state, fHalService->getDriverController()->isScanning(), (ic->ic_flags & IEEE80211_F_BGSCAN) != 0, scan.type, scan.ssidLength);
+#endif
+    if (!(ic->ic_if.if_flags & IFF_RUNNING)) {
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+        XYLog("%s scan diag reject: reason=interface_not_running flags=0x%x status=%d\n",
+              __FUNCTION__, unsigned(ic->ic_if.if_flags), int(kIOReturnNotReady));
+#endif
         return kIOReturnNotReady;
-    if (scanPending || joinPending || (ic->ic_flags & IEEE80211_F_BGSCAN))
+    }
+    if (scanPending || (ic->ic_flags & IEEE80211_F_BGSCAN))
+        recoverStaleWCLScan(ic);
+    if (scanPending || joinPending || (ic->ic_flags & IEEE80211_F_BGSCAN)) {
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+        XYLog("%s scan diag reject: reason=busy pending=%d join=%d bgscan=%d state=%d status=%d\n",
+              __FUNCTION__, scanPending ? 1 : 0, joinPending ? 1 : 0,
+              (ic->ic_flags & IEEE80211_F_BGSCAN) ? 1 : 0,
+              int(ic->ic_state), int(kIOReturnBusy));
+#endif
         return kIOReturnBusy;
-    if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
+    }
+    if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) {
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+        XYLog("%s scan diag reject: reason=auth_or_assoc state=%d status=%d\n",
+              __FUNCTION__, int(ic->ic_state), int(kIOReturnBusy));
+#endif
         return kIOReturnBusy;
+    }
     if (scan.channelCount) {
         bool usable = false;
         for (unsigned channel = 1; channel <= IEEE80211_CHAN_MAX; ++channel)
             if (ic->ic_channels[channel].ic_flags &&
                 AirportWCL::scanChannelSelected(scan.channels, true, channel))
                 usable = true;
-        if (!usable)
+        if (!usable) {
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+            XYLog("%s scan diag reject: reason=no_usable_channel requested=%u status=%d\n",
+                  __FUNCTION__, unsigned(scan.channelCount),
+                  int(kIOReturnUnsupported));
+#endif
             return kIOReturnUnsupported;
+        }
     }
     scanPending = true;
     scanCompleted = false;
-    scanSkipCompletion = ic->ic_state == IEEE80211_S_SCAN &&
-        ((scan.type != 2 && scan.ssidLength != 0) ||
-         ic->ic_wcl_scan_ssid_length != 0 || ic->ic_des_esslen != 0);
+    scanStartTimeNs = wclMonotonicTimeNs();
+
+    scanDiagBeaconEvents = 0;
+    scanDiagPublished = 0;
+    scanDiagDropNode = 0;
+    scanDiagDropSSID = 0;
+    scanDiagDropIE = 0;
+    scanDiagDropChannel = 0;
+    scanDiagDropChannelRange = 0;
+    scanDiagDropAlloc = 0;
+    scanDiagPostOK = 0;
+    scanDiagPostFail = 0;
+    ++scanDiagSequence;
+    scanDiagPayloadSamples = 0;
+
+    ++ic->ic_wcl_scan_diag_sequence;
+    ic->ic_wcl_diag_rx_mpdu = 0;
+    ic->ic_wcl_diag_rx_frame = 0;
+    ic->ic_wcl_diag_mgmt = 0;
+    ic->ic_wcl_diag_mgmt_candidate = 0;
+    ic->ic_wcl_diag_mgmt_other = 0;
+    ic->ic_wcl_diag_recv_mgmt = 0;
+    ic->ic_wcl_diag_probe_resp = 0;
+
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    auto logScanRXSummary = [this, ic](const char *reason, IOReturn status) {
+        XYLog("%s scan RX summary: seq=%u status=%d reason=%s "
+              "mpdu=%llu frame=%llu mgmt=%llu candidate=%llu other=%llu "
+              "recvMgmt=%llu probeResp=%llu\n",
+              "beginWCLScan", unsigned(scanDiagSequence), int(status), reason,
+              static_cast<unsigned long long>(ic->ic_wcl_diag_rx_mpdu),
+              static_cast<unsigned long long>(ic->ic_wcl_diag_rx_frame),
+              static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt),
+              static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt_candidate),
+              static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt_other),
+              static_cast<unsigned long long>(ic->ic_wcl_diag_recv_mgmt),
+              static_cast<unsigned long long>(ic->ic_wcl_diag_probe_resp));
+    };
+
+    XYLog("%s scan diag begin: seq=%u type=%u ssidLen=%u "
+          "channelCount=%u state=%d restricted=%d\n",
+          __FUNCTION__, unsigned(scanDiagSequence),
+          unsigned(scan.type), unsigned(scan.ssidLength),
+          unsigned(scan.channelCount), int(ic->ic_state),
+          scan.channelCount ? 1 : 0);
+#endif
+    if (ic->ic_state == IEEE80211_S_SCAN &&
+        fHalService->getDriverController()->isScanning()) {
+        int abortErr = fHalService->getDriverController()->abortScan();
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+        XYLog("%s scan diag abort_old: seq=%u err=%d\n",
+              __FUNCTION__, unsigned(scanDiagSequence), abortErr);
+#else
+        (void)abortErr;
+#endif
+        if (wclStopping || !scanPending) {
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+            XYLog("%s scan diag aborted_during_prep: seq=%u\n",
+                  __FUNCTION__, unsigned(scanDiagSequence));
+#endif
+            scanPending = false;
+            scanStartTimeNs = 0;
+            return kIOReturnAborted;
+        }
+    }
+    scanSkipCompletion = false;
     ic->ic_wcl_scan_requested = true;
     ic->ic_wcl_scan_active = scan.type != 2;
     ic->ic_wcl_scan_ssid_length = scan.type == 2 ? 0 : scan.ssidLength;
     memcpy(ic->ic_wcl_scan_ssid, scan.ssid, sizeof(scan.ssid));
     ic->ic_wcl_scan_restricted = scan.channelCount != 0;
     memcpy(ic->ic_wcl_scan_channels, scan.channels, sizeof(scan.channels));
-    scanSource->setTimeoutMS(20000);
+    scanSource->setTimeoutMS(8000);
+    scanSource->enable();
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    XYLog("%s scan diag start: seq=%u timeout_ms=8000 state=%d "
+          "type=%u ssidLen=%u channelCount=%u skipCompletion=%d\n",
+          __FUNCTION__, unsigned(scanDiagSequence), int(ic->ic_state),
+          unsigned(scan.type), unsigned(scan.ssidLength),
+          unsigned(scan.channelCount), scanSkipCompletion ? 1 : 0);
+#endif
     if (ic->ic_state == IEEE80211_S_RUN) {
         ieee80211_begin_cache_bgscan(&ic->ic_if);
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+        XYLog("%s scan diag bgscan: seq=%u flags=0x%x bgscan=%d state=%d\n",
+              __FUNCTION__, unsigned(scanDiagSequence),
+              unsigned(ic->ic_flags),
+              (ic->ic_flags & IEEE80211_F_BGSCAN) ? 1 : 0,
+              int(ic->ic_state));
+#endif
         if (!(ic->ic_flags & IEEE80211_F_BGSCAN)) {
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+            XYLog("%s scan diag abort: reason=bgscan_not_started seq=%u state=%d\n",
+                  __FUNCTION__, unsigned(scanDiagSequence), int(ic->ic_state));
+#endif
             scanPending = false;
+            scanStartTimeNs = 0;
             ic->ic_wcl_scan_requested = false;
             scanSource->cancelTimeout();
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+            logScanRXSummary("bgscan_not_started", kIOReturnBusy);
+#endif
             return kIOReturnBusy;
         }
-    } else if (ic->ic_state != IEEE80211_S_SCAN) {
+    } else {
         int error = ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+        XYLog("%s scan diag newstate: seq=%u target=SCAN error=%d state_after=%d\n",
+              __FUNCTION__, unsigned(scanDiagSequence), error, int(ic->ic_state));
+#endif
         if (error) {
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+            XYLog("%s scan diag abort: reason=newstate_failed seq=%u error=%d\n",
+                  __FUNCTION__, unsigned(scanDiagSequence), error);
+#endif
             scanPending = false;
+            scanStartTimeNs = 0;
             ic->ic_wcl_scan_requested = false;
             scanSource->cancelTimeout();
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+            logScanRXSummary("newstate_failed", kIOReturnError);
+#endif
             return kIOReturnError;
         }
     }
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    XYLog("%s scan diag accepted: seq=%u state=%d flags=0x%x pending=%d\n",
+          __FUNCTION__, unsigned(scanDiagSequence), int(ic->ic_state),
+          unsigned(ic->ic_flags), scanPending ? 1 : 0);
+#endif
     return kIOReturnSuccess;
 }
 
 void AirportItlwmSkywalkInterface::finishWCLScan(IOReturn status)
 {
-    if (!scanPending)
+    if (!scanPending) {
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+        XYLog("%s scan diag finish ignored: reason=not_pending seq=%u status=%d\n",
+              __FUNCTION__, unsigned(scanDiagSequence), int(status));
+#endif
         return;
+    }
+
+    ieee80211com *ic = fHalService->get80211Controller();
+    bool completed = scanCompleted;
+
     scanPending = false;
     scanCompleted = false;
+    scanSkipCompletion = false;
+    scanStartTimeNs = 0;
     scanSource->cancelTimeout();
-    fHalService->get80211Controller()->ic_wcl_scan_requested = false;
-    instance->postMessage(this, AirportWCL::ScanDone, &status, sizeof(status), true);
+    ic->ic_wcl_scan_requested = false;
+    if (status == kIOReturnTimeout || status == kIOReturnAborted) {
+        if (fHalService && fHalService->getDriverController() &&
+            ((ic->ic_flags & IEEE80211_F_BGSCAN) ||
+             fHalService->getDriverController()->isScanning())) {
+            fHalService->getDriverController()->abortScan();
+        }
+        ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+    }
+
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    XYLog("%s scan diag finish: seq=%u status=%d completed=%d state=%d nodes=%u\n",
+          __FUNCTION__, unsigned(scanDiagSequence), int(status),
+          completed ? 1 : 0, int(ic->ic_state), unsigned(ic->ic_nnodes));
+    XYLog("[WCL-DIAG] POST237 t=%llu seq=%u status=%d\n",
+          (unsigned long long)mach_absolute_time(),
+          unsigned(scanDiagSequence),
+          int(status));
+#endif
+    IOReturn postStatus = instance->postMessage(
+        this, AirportWCL::ScanDone, &status, sizeof(status), true);
+    if (postStatus != kIOReturnSuccess) {
+        XYLog("%s scan diag ScanDone post FAILED: seq=%u status=%d\n",
+              __FUNCTION__, unsigned(scanDiagSequence), int(postStatus));
+    }
+
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    XYLog("%s scan diag: seq=%u done=%d post=%d state=%d nodes=%u "
+          "events=%u published=%u drop[node=%u ssid=%u ie=%u "
+          "channel=%u range=%u alloc=%u] resultPost[ok=%u fail=%u]\n",
+          __FUNCTION__, unsigned(scanDiagSequence), int(status), int(postStatus), int(ic->ic_state),
+          unsigned(ic->ic_nnodes),
+          unsigned(scanDiagBeaconEvents), unsigned(scanDiagPublished),
+          unsigned(scanDiagDropNode), unsigned(scanDiagDropSSID),
+          unsigned(scanDiagDropIE), unsigned(scanDiagDropChannel),
+          unsigned(scanDiagDropChannelRange), unsigned(scanDiagDropAlloc),
+          unsigned(scanDiagPostOK), unsigned(scanDiagPostFail));
+
+    XYLog("%s scan diag: scanCompleted=%d\n",
+          __FUNCTION__, completed ? 1 : 0);
+
+    XYLog("%s scan RX summary: seq=%u mpdu=%llu frame=%llu "
+          "mgmt=%llu candidate=%llu other=%llu recvMgmt=%llu probeResp=%llu\n",
+          __FUNCTION__, unsigned(ic->ic_wcl_scan_diag_sequence),
+          static_cast<unsigned long long>(ic->ic_wcl_diag_rx_mpdu),
+          static_cast<unsigned long long>(ic->ic_wcl_diag_rx_frame),
+          static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt),
+          static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt_candidate),
+          static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt_other),
+          static_cast<unsigned long long>(ic->ic_wcl_diag_recv_mgmt),
+          static_cast<unsigned long long>(ic->ic_wcl_diag_probe_resp));
+#else
+    (void)completed;
+#endif
 }
 
 void AirportItlwmSkywalkInterface::completeWCLScan()
@@ -304,23 +626,49 @@ void AirportItlwmSkywalkInterface::completeWCLScan()
         finishWCLScan(scanCompleted ? kIOReturnSuccess : kIOReturnTimeout);
 }
 
-void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, const uint8_t *ies, size_t length)
+void AirportItlwmSkywalkInterface::publishWCLBeacon(
+    const ieee80211_node *node, const uint8_t *ies, size_t length)
 {
-    if (!node || node->ni_esslen > 32 || !AirportWCL::validIEs(ies, length))
+    const bool countScan = scanPending;
+
+    if (!node) {
+        if (countScan) ++scanDiagDropNode;
         return;
+    }
+    if (node->ni_esslen > 32) {
+        if (countScan) ++scanDiagDropSSID;
+        return;
+    }
+    if (!AirportWCL::validIEs(ies, length)) {
+        if (countScan) ++scanDiagDropIE;
+        return;
+    }
+
     ieee80211com *ic = fHalService->get80211Controller();
-    if (!node->ni_chan || node->ni_chan == IEEE80211_CHAN_ANYC)
+    if (!node->ni_chan || node->ni_chan == IEEE80211_CHAN_ANYC) {
+        if (countScan) ++scanDiagDropChannel;
         return;
+    }
+
     unsigned channel = ieee80211_chan2ieee(ic, node->ni_chan);
-    if (!channel || channel > 196)
+    if (!channel || channel > 196) {
+        if (countScan) ++scanDiagDropChannelRange;
         return;
+    }
+
+    const size_t originalIELength = length;
+    const uint32_t originalIEHash = wclDiagHash(ies, length);
     size_t size = sizeof(AirportWCL::BeaconMetadata) + length;
     auto metadata = static_cast<AirportWCL::BeaconMetadata *>(IOMalloc(size));
-    if (!metadata)
+    if (!metadata) {
+        if (countScan) ++scanDiagDropAlloc;
         return;
+    }
+
     *metadata = {};
     metadata->ieLength = uint32_t(length);
-    metadata->channelSpec = uint16_t(channel | (IEEE80211_IS_CHAN_5GHZ(node->ni_chan) ? 0xd000 : 0x1000));
+    metadata->channelSpec = uint16_t(
+        channel | (IEEE80211_IS_CHAN_5GHZ(node->ni_chan) ? 0xd000 : 0x1000));
     metadata->channel = channel;
     metadata->ssidLength = node->ni_esslen;
     memcpy(metadata->ssid, node->ni_essid, node->ni_esslen);
@@ -330,9 +678,77 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
     metadata->capability = node->ni_capinfo;
     metadata->flags = AirportWCL::SSIDPresent | AirportWCL::RSSIValid;
     memcpy(metadata + 1, ies, length);
+
     metadata->ieLength = uint32_t(AirportWCL::selectWPA2TransitionMode(
         reinterpret_cast<uint8_t *>(metadata + 1), length));
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    const uint8_t *finalIEs = reinterpret_cast<const uint8_t *>(metadata + 1);
+    const uint32_t finalIEHash = wclDiagHash(finalIEs, metadata->ieLength);
+    const bool finalIEValid = AirportWCL::validIEs(finalIEs, metadata->ieLength);
+#endif
     size_t messageSize = sizeof(*metadata) + metadata->ieLength;
+
+    bool logSample = false;
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    if (countScan && scanDiagPayloadSamples < 2) {
+        ++scanDiagPayloadSamples;
+        logSample = true;
+
+        char ssidHex[97];
+        char iePreview[97];
+        wclDiagHex(metadata->ssid, metadata->ssidLength,
+                   ssidHex, sizeof(ssidHex));
+        wclDiagHex(finalIEs, metadata->ieLength,
+                   iePreview, sizeof(iePreview));
+
+        XYLog("%s payload: seq=%u sample=%u ptr=%p alloc=%u "
+              "msg=%u meta=%u ieRaw=%u ieFinal=%u "
+              "hashRaw=%08x hashFinal=%08x ieValid=%d\n",
+              __FUNCTION__, unsigned(scanDiagSequence),
+              unsigned(scanDiagPayloadSamples), metadata,
+              unsigned(size), unsigned(messageSize),
+              unsigned(sizeof(*metadata)), unsigned(originalIELength),
+              unsigned(metadata->ieLength), unsigned(originalIEHash),
+              unsigned(finalIEHash), finalIEValid ? 1 : 0);
+
+        XYLog("%s fields: ssidLen=%u ssidHex=%s "
+              "bssid=%02x:%02x:%02x:%02x:%02x:%02x "
+              "rssi=%d noise=%d snr=%d channel=%u "
+              "channelSpec=%04x interval=%u capability=%04x "
+              "flags=%08x iePreview=%s\n",
+              __FUNCTION__, unsigned(metadata->ssidLength), ssidHex,
+              metadata->bssid[0], metadata->bssid[1],
+              metadata->bssid[2], metadata->bssid[3],
+              metadata->bssid[4], metadata->bssid[5],
+              int(metadata->rssi), int(metadata->noise),
+              int(metadata->snr), unsigned(metadata->channel),
+              unsigned(metadata->channelSpec),
+              unsigned(metadata->interval),
+              unsigned(metadata->capability),
+              unsigned(metadata->flags), iePreview);
+
+        // Diagnostic: dump the complete final IE data in 32-byte chunks.
+        for (size_t offset = 0; offset < metadata->ieLength; offset += 32) {
+            char ieChunk[97];
+            size_t chunkLength = metadata->ieLength - offset;
+
+            if (chunkLength > 32) {
+                chunkLength = 32;
+            }
+
+            wclDiagHex(finalIEs + offset, chunkLength,
+                       ieChunk, sizeof(ieChunk));
+
+            XYLog("%s ieData: seq=%u offset=%u len=%u hex=%s\n",
+                  __FUNCTION__,
+                  unsigned(scanDiagSequence),
+                  unsigned(offset),
+                  unsigned(chunkLength),
+                  ieChunk);
+        }
+    }
+#endif
+
     if (assocNotified && IEEE80211_ADDR_EQ(node->ni_bssid, joinBSSID)) {
         wclBssValid = messageSize <= sizeof(wclBssInfo);
         if (wclBssValid) {
@@ -340,7 +756,42 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
             memcpy(wclBssInfo, metadata, messageSize);
         }
     }
-    instance->postMessage(this, AirportWCL::ScanResult, metadata, messageSize, true);
+
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    XYLog("[WCL-DIAG] POST201 t=%llu seq=%u ch=%u "
+          "bssid=%02x:%02x:%02x:%02x:%02x:%02x ie=%u msg=%u\n",
+          (unsigned long long)mach_absolute_time(),
+          unsigned(scanDiagSequence),
+          unsigned(metadata->channel),
+          unsigned(metadata->bssid[0]), unsigned(metadata->bssid[1]),
+          unsigned(metadata->bssid[2]), unsigned(metadata->bssid[3]),
+          unsigned(metadata->bssid[4]), unsigned(metadata->bssid[5]),
+          unsigned(metadata->ieLength),
+          unsigned(messageSize));
+#endif
+    IOReturn postStatus = instance->postMessage(
+        this, AirportWCL::ScanResult, metadata, messageSize, true);
+
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    if (logSample) {
+        XYLog("%s postResult: seq=%u id=%u ptr=%p "
+              "msg=%u alloc=%u status=%d\n",
+              __FUNCTION__, unsigned(scanDiagSequence),
+              unsigned(AirportWCL::ScanResult), metadata,
+              unsigned(messageSize), unsigned(size), int(postStatus));
+    }
+#else
+    (void)logSample;
+#endif
+
+    if (countScan) {
+        ++scanDiagPublished;
+        if (postStatus == kIOReturnSuccess)
+            ++scanDiagPostOK;
+        else
+            ++scanDiagPostFail;
+    }
+
     IOFree(metadata, size);
 }
 
@@ -704,6 +1155,15 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             auto beacon = static_cast<ieee80211_beacon_event *>(data);
             if (!beacon)
                 break;
+
+            if (scanPending)
+                ++scanDiagBeaconEvents;
+
+            if (!beacon->node) {
+                if (scanPending)
+                    ++scanDiagDropNode;
+                break;
+            }
             // Retain the actual associated beacon, including its advancing TSF.
             // WCL polls BEACON_INFO to distinguish fresh reception from a stale BSS.
             if (assocNotified && (joinPending || portAuthorized) &&
@@ -770,6 +1230,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 else {
                     scanCompleted = true;
                     scanSource->setTimeoutMS(0);
+                    scanSource->enable();
                 }
             }
             break;

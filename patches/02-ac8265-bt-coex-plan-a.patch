@@ -1,0 +1,478 @@
+--- a/itlwm/hal_iwm/utils.cpp
++++ b/itlwm/hal_iwm/utils.cpp
+@@ -129,10 +129,13 @@
+     struct iwm_bt_coex_cmd bt_cmd;
+     
+     bt_cmd.mode = htole32(IWM_BT_COEX_NW);
+-    bt_cmd.enabled_modules = htole32(IWM_BT_COEX_HIGH_BAND_RET | IWM_BT_COEX_SYNC2SCO_ENABLED);
++    bt_cmd.enabled_modules = htole32(IWM_BT_COEX_HIGH_BAND_RET |
++                                     IWM_BT_COEX_SYNC2SCO_ENABLED |
++                                     IWM_BT_COEX_CORUN_ENABLED);
+     
+     if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT))
+-        bt_cmd.enabled_modules |= IWM_BT_COEX_MPLUT_ENABLED;
++        bt_cmd.enabled_modules |= htole32(IWM_BT_COEX_MPLUT_ENABLED |
++                                          IWM_BT_COEX_MPLUT_BOOST_ENABLED);
+     
+     return iwm_send_cmd_pdu(sc, IWM_BT_CONFIG, 0, sizeof(bt_cmd),
+                             &bt_cmd);
+--- a/itlwm/hal_iwm/coex.cpp
++++ b/itlwm/hal_iwm/coex.cpp
+@@ -25,6 +25,8 @@
+ uint16_t ItlIwm::
+ iwm_coex_agg_time_limit(struct iwm_softc *sc, struct ieee80211_node *ni)
+ {
++    if (ni && ni->ni_chan && IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
++        return LINK_QUAL_AGG_TIME_LIMIT_BT_ACT;
+     return LINK_QUAL_AGG_TIME_LIMIT_DEF;
+ }
+ 
+@@ -86,6 +88,10 @@
+     return le32_to_cpu(mvm->last_bt_notif.bt_activity_grading) <
+                 BT_HIGH_TRAFFIC;
+ #else
++    struct ieee80211_node *ni = sc->sc_ic.ic_bss;
++    if (ni && ni->ni_chan && IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) &&
++        sc->non_shared_ant != 0)
++        return false;
+     return true;
+ #endif
+ }
+@@ -115,6 +121,8 @@
+     lut_type = iwl_get_coex_type(mvm, mvmsta->vif);
+     return lut_type != BT_COEX_LOOSE_LUT;
+ #else
++    if (ni && ni->ni_chan && IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
++        return false;
+     return true;
+ #endif
+ }
+@@ -128,7 +136,7 @@
+ #ifdef notyet_coex
+     return le32_to_cpu(mvm->last_bt_notif.bt_activity_grading) >= BT_LOW_TRAFFIC;
+ #else
+-    return false;
++    return true;
+ #endif
+ }
+ 
+--- a/itlwm/hal_iwm/mac80211.cpp
++++ b/itlwm/hal_iwm/mac80211.cpp
+@@ -639,6 +639,26 @@
+     int err = 0;
+     uint32_t status;
+     size_t cmdsize;
++
++    if (tid >= IWM_MAX_TID_COUNT)
++        return EINVAL;
++    if (!start) {
++        /* Stop admitting frames before waiting for the firmware to drain DMA.
++         * The command wait must stay outside the workloop gate. */
++        getMainCommandGate()->runAction([](OSObject *, void *arg0, void *arg1,
++            void *, void *) -> IOReturn {
++            auto sc = static_cast<struct iwm_softc *>(arg0);
++            unsigned tid = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg1));
++            sc->agg_tid_disable |= (1 << tid);
++            return kIOReturnSuccess;
++        }, sc, reinterpret_cast<void *>(static_cast<uintptr_t>(tid)));
++        int generation = sc->sc_generation;
++        err = iwm_flush_tx_path(sc, 1 << (IWM_FIRST_AGG_TX_QUEUE + tid));
++        if (err)
++            return err;
++        if (generation != sc->sc_generation)
++            return ENXIO;
++    }
+ 
+     memset(&cmd, 0, sizeof(cmd));
+ 
+@@ -979,6 +999,7 @@
+                      m, BPF_DIRECTION_IN);
+     }
+ #endif
++    ++sc->sc_ic.ic_wcl_diag_rx_frame;
+     ieee80211_inputm(IC2IFP(ic), m, ni, rxi, ml);
+     ieee80211_release_node(ic, ni);
+ }
+@@ -1058,9 +1079,35 @@
+         ifp->netStat->outputErrors++;
+ }
+ 
++/* A delayed completion must not wrap through the ring and reclaim new TX. */
++static bool
++iwm_txq_advance_valid(const struct iwm_tx_ring *ring, int idx)
++{
++    if (idx < 0 || idx >= IWM_TX_RING_COUNT)
++        return false;
++    unsigned pending = (ring->cur - ring->tail + IWM_TX_RING_COUNT) % IWM_TX_RING_COUNT;
++    unsigned advance = (idx - ring->tail + IWM_TX_RING_COUNT) % IWM_TX_RING_COUNT;
++    return advance <= pending;
++}
++
+ void ItlIwm::
+ iwm_ampdu_txq_advance(struct iwm_softc *sc, struct iwm_tx_ring *ring, int idx)
+ {
++    if (!getMainWorkLoop()->inGate()) {
++        getMainCommandGate()->runAction([](OSObject *, void *arg0, void *arg1,
++            void *arg2, void *) -> IOReturn {
++            auto sc = static_cast<struct iwm_softc *>(arg0);
++            auto that = container_of(sc, ItlIwm, com);
++            that->iwm_ampdu_txq_advance(sc, static_cast<struct iwm_tx_ring *>(arg1), static_cast<int>(reinterpret_cast<intptr_t>(arg2)));
++            return kIOReturnSuccess;
++        }, sc, ring, reinterpret_cast<void *>(static_cast<intptr_t>(idx)));
++        return;
++    }
++    /* -1 means drain: sample cur after acquiring the gate. */
++    if (idx == -1)
++        idx = ring->cur;
++    if (!iwm_txq_advance_valid(ring, idx))
++        return;
+     struct iwm_tx_data *txd;
+ 
+     while (ring->tail != idx) {
+@@ -1304,6 +1351,9 @@
+     u8 skb_freed = 0;
+     u8 lq_color;
+     
++    if (!iwm_txq_advance_valid(ring, idx))
++        return;
++
+     while (ring->tail != idx) {
+         txd = &ring->data[ring->tail];
+         struct ieee80211_tx_info *info = &txd->info;
+@@ -1389,34 +1439,44 @@
+ void ItlIwm::
+ iwm_txd_done(struct iwm_softc *sc, struct iwm_tx_data *txd)
+ {
+-    struct ieee80211com *ic = &sc->sc_ic;
+-    
+-    //    bus_dmamap_sync(sc->sc_dmat, txd->map, 0, txd->map->dm_mapsize,
+-    //        BUS_DMASYNC_POSTWRITE);
+-    //    bus_dmamap_unload(sc->sc_dmat, txd->map);
+-    if (txd->m) {
+-        mbuf_freem(txd->m);
+-        txd->m = NULL;
+-    }
+-    
+-    KASSERT(txd->in, "txd->in");
+-    ieee80211_release_node(ic, &txd->in->in_ni);
++    /* Callers serialize ring ownership with the workloop gate. Detach all
++     * ownership before freeing: mbuf release may invoke an external callback. */
++    mbuf_t m = txd->m;
++    struct iwm_node *in = txd->in;
++    txd->m = NULL;
+     txd->in = NULL;
+     txd->totlen = 0;
+     txd->txmcs = 0;
+     txd->txrate = 0;
+     txd->fc = 0;
+     memset(&txd->info, 0, sizeof(struct ieee80211_tx_info));
++    if (m)
++        mbuf_freem(m);
++    if (in)
++        ieee80211_release_node(&sc->sc_ic, &in->in_ni);
+ }
+ 
+ void ItlIwm::
+ iwm_clear_oactive(struct iwm_softc *sc, struct iwm_tx_ring *ring)
+ {
++    if (!getMainWorkLoop()->inGate()) {
++        getMainCommandGate()->runAction([](OSObject *, void *arg0, void *arg1,
++            void *arg2, void *) -> IOReturn {
++            auto sc = static_cast<struct iwm_softc *>(arg0);
++            auto that = container_of(sc, ItlIwm, com);
++            that->iwm_clear_oactive(sc, static_cast<struct iwm_tx_ring *>(arg1));
++            return kIOReturnSuccess;
++        }, sc, ring);
++        return;
++    }
+     struct ieee80211com *ic = &sc->sc_ic;
+     struct _ifnet *ifp = &ic->ic_if;
+ 
+     if (ring->queued < IWM_TX_RING_LOMARK) {
+         sc->qfullmsk &= ~(1 << ring->qid);
++        if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) ||
++            (ic->ic_state == IEEE80211_S_RUN && sc->ns_nstate != IEEE80211_S_RUN))
++            return;
+         if (sc->qfullmsk == 0 && ifq_is_oactive(&ifp->if_snd)) {
+             ifq_clr_oactive(&ifp->if_snd);
+             (*ifp->if_start)(ifp);
+@@ -1645,6 +1705,10 @@
+     wh = mtod(m, struct ieee80211_frame *);
+     type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
+     subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
++#ifdef AIRPORT_WCL
++    const int trafficAC = ieee80211_has_qos(wh) ?
++        ieee80211_wcl_ac(ieee80211_get_qos(wh) & IEEE80211_QOS_TID) : EDCA_AC_BE;
++#endif
+     
+     if (type == IEEE80211_FC0_TYPE_CTL)
+         hdrlen = sizeof(struct ieee80211_frame_min);
+@@ -1680,7 +1744,8 @@
+         if (!IEEE80211_IS_MULTICAST(wh->i_addr1) &&
+             type == IEEE80211_FC0_TYPE_DATA &&
+             subtype != IEEE80211_FC0_SUBTYPE_NODATA &&
+-            sc->sc_tx_ba[tid].wn == in &&
++            sc->sc_tx_ba[qostid].wn == in &&
++            !(sc->agg_tid_disable & (1 << qostid)) &&
+             ba->ba_state == IEEE80211_BA_AGREED) {
+             qid = agg_qid;
+             tid = qostid;
+@@ -1688,7 +1753,19 @@
+         }
+     }
+     
++#ifdef AIRPORT_VTD
++    if (dmaDetaching || qid < 0 || qid >= nitems(sc->txq)) {
++        mbuf_freem(m);
++        return ENXIO;
++    }
++#endif
+     ring = &sc->txq[qid];
++#ifdef AIRPORT_VTD
++    if (!ring->desc || ring->data[ring->cur].m || ring->queued >= IWM_TX_RING_COUNT - 1) {
++        mbuf_freem(m);
++        return ENOBUFS;
++    }
++#endif
+     desc = &ring->desc[ring->cur];
+     memset(desc, 0, sizeof(*desc));
+     data = &ring->data[ring->cur];
+@@ -1835,7 +1912,7 @@
+     
+     tx->tx_flags |= htole32(flags);
+     
+-    nsegs = data->map->cursor->getPhysicalSegmentsWithCoalesce(m, &segs[0], IWM_NUM_OF_TBS - 2);
++    nsegs = bus_dmamap_packet(data->map, m, &segs[0], IWM_NUM_OF_TBS - 2, false);
+     //    XYLog("map frame dm_nsegs=%d\n", data->map->dm_nsegs);
+     if (nsegs == 0) {
+         XYLog("%s: can't map mbuf (error %d)\n", DEVNAME(sc), data->map->dm_nsegs);
+@@ -1901,6 +1978,10 @@
+     if (ic->ic_if.if_flags & IFF_UP)
+         sc->sc_tx_timer[ring->qid] = 15;
+     
++#ifdef AIRPORT_WCL
++    if (type == IEEE80211_FC0_TYPE_DATA && !(subtype & IEEE80211_FC0_SUBTYPE_NODATA))
++        ++ic->ic_wcl_tx_packets[trafficAC];
++#endif
+     return 0;
+ }
+ 
+@@ -2432,8 +2513,11 @@
+     if ((ic->ic_opmode == IEEE80211_M_MONITOR ||
+          (in->in_ni.ni_flags & IEEE80211_NODE_HT) ||
+          (in->in_ni.ni_flags & IEEE80211_NODE_VHT))) {
++        uint8_t chains_static = 1;
++        uint8_t chains_dynamic = (in->in_ni.ni_chan &&
++                                  IEEE80211_IS_CHAN_2GHZ(in->in_ni.ni_chan)) ? 1 : chains;
+         err = iwm_phy_ctxt_update(sc, &sc->sc_phyctxt[0], in->in_ni.ni_chan,
+-                               chains, chains, 0);
++                               chains_static, chains_dynamic, 0);
+         if (err) {
+             XYLog("%s: failed to update PHY\n",
+                   DEVNAME(sc));
+@@ -2563,7 +2647,7 @@
+         err = iwm_sta_tx_agg(sc, &in->in_ni, tid, 0, 0, 0);
+         if (err)
+             return err;
+-        iwm_ampdu_txq_advance(sc, ring, ring->cur);
++        iwm_ampdu_txq_advance(sc, ring, -1);
+         iwm_clear_oactive(sc, ring);
+     }
+     ieee80211_ba_del(&in->in_ni);
+@@ -2991,6 +3075,7 @@
+     enum ieee80211_state ostate = ic->ic_state;
+     int arg = sc->ns_arg;
+     int err = 0, s = splnet();
++    XYLog("%s: NEWSTATE enter sc=%p ostate=%d nstate=%d flags=0x%x\n", DEVNAME(sc), (void*)sc, ostate, nstate, sc->sc_flags);
+     
+     if (sc->sc_flags & IWM_FLAG_SHUTDOWN) {
+         /* iwm_stop() is waiting for us. */
+@@ -3093,6 +3178,7 @@
+      */
+     if (sc->ns_nstate == nstate && nstate != IEEE80211_S_SCAN &&
+         nstate != IEEE80211_S_AUTH)
++        return 0;
+     
+     if (ic->ic_state == IEEE80211_S_RUN) {
+         if (nstate == IEEE80211_S_SCAN) {
+@@ -3122,6 +3208,11 @@
+ {
+     struct ieee80211_node *ni, *nextbs;
+     struct ieee80211com *ic = &sc->sc_ic;
++    XYLog("WCLSCAN state: point=iwm_endscan flags=0x%x scanning=%d bgscan=%d requested=%d\n",
++          unsigned(sc->sc_flags),
++          (sc->sc_flags & IWM_FLAG_SCANNING) ? 1 : 0,
++          (sc->sc_flags & IWM_FLAG_BGSCAN) ? 1 : 0,
++          ic->ic_wcl_scan_requested ? 1 : 0);
+     
+ //    ni = RB_MIN(ieee80211_tree, &ic->ic_tree);
+ //    for (; ni != NULL; ni = nextbs) {
+@@ -3129,10 +3220,33 @@
+ //        XYLog("%s scan_result ssid=%s, bssid=%s, ni_rsnciphers=%d, ni_rsncipher=%d, ni_rsngroupmgmtcipher=%d, ni_rsngroupcipher=%d, ni_rssi=%d,  ni_capinfo=%d, ni_intval=%d, ni_rsnakms=%d, ni_supported_rsnakms=%d, ni_rsnprotos=%d, ni_supported_rsnprotos=%d, ni_rstamp=%d\n", __FUNCTION__, ni->ni_essid, ether_sprintf(ni->ni_bssid), ni->ni_rsnciphers, ni->ni_rsncipher, ni->ni_rsngroupmgmtcipher, ni->ni_rsngroupcipher, ni->ni_rssi, ni->ni_capinfo, ni->ni_intval, ni->ni_rsnakms, ni->ni_supported_rsnakms, ni->ni_rsnprotos, ni->ni_supported_rsnprotos, ni->ni_rstamp);
+ //    }
+     
++    XYLog("%s: ENDSCAN enter sc=%p flags=0x%x\n", DEVNAME(sc), (void*)sc, sc->sc_flags);
+     if ((sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)) == 0)
+         return;
+     
++    
++    int tree_count = 0;
++
++    XYLog("%s scan_tree_begin ic_nnodes=%u\n",
++          __FUNCTION__, (unsigned int)ic->ic_nnodes);
++
++    ni = RB_MIN(ieee80211_tree, &ic->ic_tree);
++    for (; ni != NULL; ni = nextbs) {
++        nextbs = RB_NEXT(ieee80211_tree, &ic->ic_tree, ni);
++        tree_count++;
++
++        XYLog("%s scan_node ssid=%.*s bssid=%s rssi=%d freq_mhz=%d inact=%d refcnt=%d\n",
++              __FUNCTION__, (int)ni->ni_esslen, ni->ni_essid,
++              ether_sprintf(ni->ni_bssid), ni->ni_rssi,
++              ni->ni_chan ? ni->ni_chan->ic_freq : 0,
++              ni->ni_inact, ni->ni_refcnt);
++    }
++
++    XYLog("%s scan_tree_end ic_nnodes=%u tree_count=%d\n",
++          __FUNCTION__, (unsigned int)ic->ic_nnodes, tree_count);
++
+     sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
++    XYLog("%s: ENDSCAN cleared sc=%p flags=0x%x\n", DEVNAME(sc), (void*)sc, sc->sc_flags);
+     ieee80211_end_scan(&ic->ic_if);
+ }
+ 
+@@ -3475,6 +3589,10 @@
+     KASSERT(sc->task_refs.refs == 0, "sc->task_refs.refs == 0");
+     //        refcnt_init(&sc->task_refs);
+     
++#ifdef AIRPORT_WCL
++    if (ic->ic_event_handler)
++        ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_RESET_BEGIN, NULL);
++#endif
+     err = iwm_init_hw(sc);
+     if (err) {
+         if (generation == sc->sc_generation)
+@@ -3514,6 +3632,10 @@
+             return err;
+         }
+     } while (ic->ic_state != IEEE80211_S_SCAN);
++#ifdef AIRPORT_WCL
++    if (ic->ic_event_handler)
++        ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_READY, NULL);
++#endif
+     
+     return 0;
+ }
+@@ -3530,7 +3652,9 @@
+     mbuf_t m;
+     int ac = EDCA_AC_BE; /* XXX */
+     
+-    if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd)) {
++    if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd) ||
++        (sc->sc_flags & IWM_FLAG_SHUTDOWN) ||
++        (ic->ic_state == IEEE80211_S_RUN && sc->ns_nstate != IEEE80211_S_RUN)) {
+         return kIOReturnOutputDropped;
+     }
+     
+@@ -3604,7 +3728,11 @@
+ //        if (that->outputThreadSignal) {
+ //            semaphore_signal(that->outputThreadSignal);
+ //        }
++#ifdef AIRPORT_WCL
++    that->getMainCommandGate()->runAction(_iwm_start_task, &that->com.sc_ic.ic_ac.ac_if);
++#else
+     that->getMainCommandGate()->attemptAction(_iwm_start_task, &that->com.sc_ic.ic_ac.ac_if);
++#endif
+ //    _iwm_start_task(that, &that->com.sc_ic.ic_ac.ac_if, NULL, NULL, NULL);
+ }
+ 
+@@ -3641,6 +3769,16 @@
+         sc->sc_cmd_resp_len[i] = 0;
+     }
+     ifp->if_flags &= ~IFF_RUNNING;
++#ifdef AIRPORT_WCL
++    // Firmware scan was cancelled by stop_device; no completion will clear these.
++    // Clear software busy state before advertising the stop or starting a new scan.
++    ic->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_ASCAN);
++    ic->ic_wcl_scan_requested = false;
++    ic->ic_wcl_scan_active = false;
++    ic->ic_wcl_scan_ssid_length = 0;
++    if (ic->ic_event_handler)
++        ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_STOPPED, NULL);
++#endif
+     ifq_flush(&ifp->if_snd);
+     ifq_clr_oactive(&ifp->if_snd);
+     
+@@ -4945,8 +5083,27 @@
+     else
+         sc->sc_flags &= ~IWM_FLAG_HW_ERR;
+     
+-    if (!fatal && (ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP)
++    if (!fatal && (ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP) {
++#ifdef AIRPORT_WCL
++        int error = that->iwm_init(ifp);
++        // One bounded retry for the observed cold-boot firmware DMA timeout.
++        // Respect a concurrent power-off/RF kill instead of bringing it back up.
++        if ((error == ETIMEDOUT || error == EWOULDBLOCK) && (ifp->if_flags & IFF_UP) &&
++            !(sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_RFKILL | IWM_FLAG_HW_ERR))) {
++            XYLog("WCL: retrying firmware initialization after timeout\n");
++            error = that->iwm_init(ifp);
++        }
++        if (error && !(ifp->if_flags & IFF_RUNNING)) {
++            sc->sc_ic.ic_wcl_mac_reconfig = false;
++            ifp->if_flags &= ~IFF_UP;
++            XYLog("WCL: initialization failed %d; activation can be retried\n", error);
++            if (sc->sc_ic.ic_event_handler)
++                sc->sc_ic.ic_event_handler(&sc->sc_ic, IEEE80211_EVT_DRIVER_STOPPED, NULL);
++        }
++#else
+         that->iwm_init(ifp);
++#endif
++    }
+     
+     //    rw_exit(&sc->ioctl_rwl);
+     splx(s);
+@@ -4997,8 +5154,11 @@
+     }
+     
+     int chains = that->iwm_mimo_enabled(sc) ? 2 : 1;
++    uint8_t chains_static = 1;
++    uint8_t chains_dynamic = (in->in_ni.ni_chan &&
++                              IEEE80211_IS_CHAN_2GHZ(in->in_ni.ni_chan)) ? 1 : chains;
+     err = that->iwm_phy_ctxt_update(sc, in->in_phyctxt, in->in_ni.ni_chan,
+-                                 chains, chains, 0);
++                                 chains_static, chains_dynamic, 0);
+     if (err) {
+         XYLog("%s: failed to update PHY\n",
+               __FUNCTION__);
+@@ -5081,12 +5241,11 @@
+             ba->ba_bitmap = 0;
+             if (!that->iwm_sta_tx_agg(sc, ni, tid, 0, ssn, 1)) {
+                 ieee80211_addba_resp_accept(ic, ni, tid);
+-                sc->lq_sta.rs_drv.lq.agg_frame_cnt_limit = LINK_QUAL_AGG_FRAME_LIMIT_DEF;
+ 
+                 XYLog("Tx aggregation enabled on ra = %s tid = %d\n",
+                          ether_sprintf(ni->ni_macaddr), tid);
+ 
+-                iwl_mvm_send_lq_cmd(sc, &sc->lq_sta.rs_drv.lq);
++                iwl_mvm_rs_set_agg_limit(sc, LINK_QUAL_AGG_FRAME_LIMIT_DEF);
+             } else {
+             out:
+                 ieee80211_addba_resp_refuse(ic, ni, tid,
+@@ -5095,9 +5254,13 @@
+             that->iwm_nic_unlock(sc);
+             sc->ba_tx.start_tidmask &= ~(1 << tid);
+         } else if (sc->ba_tx.stop_tidmask & (1 << tid)) {
+-            sc->agg_tid_disable |= (1 << tid);
+-            that->iwm_sta_tx_agg(sc, ni, tid, 0, 0, 0);
+-            that->iwm_ampdu_txq_advance(sc, ring, ring->cur);
++            err = that->iwm_sta_tx_agg(sc, ni, tid, 0, 0, 0);
++            if (err) {
++                /* DMA ownership is unknown: let reset stop the hardware first. */
++                task_add(systq, &sc->init_task);
++                break;
++            }
++            that->iwm_ampdu_txq_advance(sc, ring, -1);
+             that->iwm_clear_oactive(sc, ring);
+             /* In DQA-mode the queue isn't removed on agg termination */
+             tx_ba = &sc->sc_tx_ba[tid];

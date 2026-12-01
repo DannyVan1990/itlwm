@@ -1,0 +1,4067 @@
+--- a/AirportItlwm/AirportItlwmV2.cpp
++++ b/AirportItlwm/AirportItlwmV2.cpp
+@@ -24,10 +24,33 @@
+ 
+ void AirportItlwm::releaseAll()
+ {
++#ifdef AIRPORT_WCL
++    if (fNetIf)
++        static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->stopWCL();
++    OSSafeReleaseNULL(driverFaultReporter);
++    OSSafeReleaseNULL(driverCoreFaultReporter);
++    OSSafeReleaseNULL(driverFaultStream);
++    OSSafeReleaseNULL(driverLogger);
++    // Stop only successfully started pipes, while their owner workloop exists.
++    if (driverSnapshotsPipeStarted) {
++        driverSnapshotsPipe->CCPipe::stopPipe();
++        driverSnapshotsPipeStarted = false;
++    }
++    if (driverDataPathPipeStarted) {
++        driverDataPathPipe->CCPipe::stopPipe();
++        driverDataPathPipeStarted = false;
++    }
++    if (driverLogPipeStarted) {
++        driverLogPipe->CCPipe::stopPipe();
++        driverLogPipeStarted = false;
++    }
++#endif
+     OSSafeReleaseNULL(driverLogPipe);
+     OSSafeReleaseNULL(driverDataPathPipe);
+     OSSafeReleaseNULL(driverSnapshotsPipe);
++#ifndef AIRPORT_WCL
+     OSSafeReleaseNULL(driverFaultReporter);
++#endif
+     if (fHalService) {
+         fHalService->release();
+         fHalService = NULL;
+@@ -64,9 +87,16 @@
+ eventHandler(struct ieee80211com *ic, int msgCode, void *data)
+ {
+     AirportItlwm *that = OSDynamicCast(AirportItlwm, ic->ic_ac.ac_if.controller);
++#ifdef AIRPORT_WCL
++    if (!that)
++        return;
++#endif
+     IO80211SkywalkInterface *interface = that->fNetIf;
+     if (!interface)
+         return;
++#ifdef AIRPORT_WCL
++    static_cast<AirportItlwmSkywalkInterface *>(interface)->handleWCLEvent(msgCode, data);
++#else
+     switch (msgCode) {
+         case IEEE80211_EVT_COUNTRY_CODE_UPDATE:
+             interface->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, NULL, 0, 0);
+@@ -80,20 +110,31 @@
+         default:
+             break;
+     }
++#endif
+ }
+ 
+ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
+ {
+     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+     (*ifp->if_watchdog)(ifp);
++
+     watchdogTimer->setTimeoutMS(kWatchDogTimerPeriod);
+ }
+ 
+ void AirportItlwm::fakeScanDone(OSObject *owner, IOTimerEventSource *sender)
+ {
++#ifndef AIRPORT_WCL
+     UInt32 msg = 0;
++#endif
+     AirportItlwm *that = (AirportItlwm *)owner;
++    XYLog("%s diag: fake scan done timer fired netif=%p\n",
++          __FUNCTION__, that->fNetIf);
++#ifdef AIRPORT_WCL
++    if (that->fNetIf)
++        static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->completeWCLScan();
++#else
+     that->fNetIf->postMessage(APPLE80211_M_SCAN_DONE, &msg, 4, 0);
++#endif
+ }
+ 
+ bool AirportItlwm::init(OSDictionary *properties)
+@@ -144,7 +185,23 @@
+     driverLogOptions.log_policy = 0;
+     driverLogPipe = CCPipe::withOwnerNameCapacity(this, "com.zxystd.AirportItlwm", "DriverLogs", &driverLogOptions);
+     XYLog("%s driverLogPipeRet %d\n", __FUNCTION__, driverLogPipe != NULL);
+-    
++#ifdef AIRPORT_WCL
++    if (!driverLogPipe || !getWorkLoop())
++        return false;
++    // The factory only initializes the pipe. startPipe creates its event sources.
++    // Qualify the native method: do not dispatch through the legacy CCPipe header.
++    driverLogPipeStarted = driverLogPipe->CCPipe::startPipe();
++    if (!driverLogPipeStarted)
++        return false;
++    CCStreamOptions loggerOptions = {};
++    CCStream *logger = CCStream::withPipeAndName(driverLogPipe, "AirportItlwm", &loggerOptions);
++    driverLogger = OSDynamicCast(CCLogStream, logger);
++    if (!driverLogger) {
++        OSSafeReleaseNULL(logger);
++        return false;
++    }
++#endif
++
+     memset(&driverLogOptions, 0, sizeof(driverLogOptions));
+     driverLogOptions.pipe_type = 0;
+     driverLogOptions.log_data_type = 0;
+@@ -159,7 +216,14 @@
+     driverLogOptions.log_policy = 0;
+     driverDataPathPipe = CCPipe::withOwnerNameCapacity(this, "com.zxystd.AirportItlwm", "DatapathEvents", &driverLogOptions);
+     XYLog("%s driverDataPathPipeRet %d\n", __FUNCTION__, driverDataPathPipe != NULL);
+-    
++#ifdef AIRPORT_WCL
++    if (!driverDataPathPipe)
++        return false;
++    driverDataPathPipeStarted = driverDataPathPipe->CCPipe::startPipe();
++    if (!driverDataPathPipeStarted)
++        return false;
++#endif
++
+     memset(&driverLogOptions, 0, sizeof(driverLogOptions));
+     driverLogOptions.pipe_type = 0x200000001;
+     driverLogOptions.log_data_type = 2;
+@@ -169,25 +233,61 @@
+     driverLogOptions.pipe_size = 128;
+     driverSnapshotsPipe = CCPipe::withOwnerNameCapacity(this, "com.zxystd.AirportItlwm", "StateSnapshots", &driverLogOptions);
+     XYLog("%s driverSnapshotsPipeRet %d\n", __FUNCTION__, driverSnapshotsPipe != NULL);
+-    
++#ifdef AIRPORT_WCL
++    if (!driverSnapshotsPipe)
++        return false;
++    driverSnapshotsPipeStarted = driverSnapshotsPipe->CCPipe::startPipe();
++    if (!driverSnapshotsPipeStarted)
++        return false;
++#endif
++
+     CCStreamOptions faultReportOptions = { 0 };
+     faultReportOptions.stream_type = 1;
+     faultReportOptions.console_level = 0xFFFFFFFFFFFFFFFF;
++#ifdef AIRPORT_WCL
++    driverFaultStream = CCStream::withPipeAndName(driverSnapshotsPipe, "FaultReporter", &faultReportOptions);
++    CCDataStream *dataStream = OSDynamicCast(CCDataStream, driverFaultStream);
++    if (!dataStream || !_fWorkloop) {
++        return false;
++    }
++    driverCoreFaultReporter = CCFaultReporter::withStreamWorkloop(dataStream, _fWorkloop);
++    if (!driverCoreFaultReporter) {
++        return false;
++    }
++    driverFaultReporter = IO80211FaultReporter::allocWithParams(driverCoreFaultReporter);
++    if (!OSDynamicCast(CommonFaultReporter, driverFaultReporter)) {
++        return false;
++    }
++#else
+     driverFaultReporter = CCStream::withPipeAndName(driverSnapshotsPipe, "FaultReporter", &faultReportOptions);
++#endif
+     XYLog("%s driverFaultReporterRet %d\n", __FUNCTION__, driverFaultReporter != NULL);
+     return driverLogPipe && driverDataPathPipe && driverSnapshotsPipe && driverFaultReporter;
+ }
+ 
+ bool AirportItlwm::start(IOService *provider)
+ {
++#if __IO80211_TARGET == __MAC_15_2
++    if (version_major != 24 || version_minor < 2)
++        return false;
++#endif
+     XYLog("%s\n", __PRETTY_FUNCTION__);
+     struct IOSkywalkEthernetInterface::RegistrationInfo registInfo;
+     int boot_value = 0;
+-    
++
+     UInt8 builtIn = 0;
+     setProperty("built-in", OSData::withBytes(&builtIn, sizeof(builtIn)));
+     setProperty("DriverKitDriver", kOSBooleanFalse);
++#ifdef AIRPORT_WCL
++    if (!initCCLogs()) {
++        releaseAll();
++        return false;
++    }
++#endif
+     if (!super::start(provider)) {
++#ifdef AIRPORT_WCL
++        releaseAll();
++#endif
+         return false;
+     }
+     pciNub->setBusMasterEnable(true);
+@@ -226,12 +326,18 @@
+     }
+     fHalService->initWithController(this, _fWorkloop, _fCommandGate);
+     fHalService->get80211Controller()->ic_event_handler = eventHandler;
+-    
++
+     if (PE_parse_boot_argn("-novht", &boot_value, sizeof(boot_value)))
+         fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_NOVHT;
+     if (PE_parse_boot_argn("-noht40", &boot_value, sizeof(boot_value)))
+         fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_NOHT40;
+-    
++
++#ifdef AIRPORT_WCL
++    int he_enabled = 0;
++    if (PE_parse_boot_argn("itlwm_he", &he_enabled, sizeof(he_enabled)) && he_enabled == 1)
++        fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_HEON;
++#endif
++
+     if (!fHalService->attach(pciNub)) {
+         XYLog("attach fail\n");
+         super::stop(pciNub);
+@@ -256,11 +362,23 @@
+     }
+     fWatchdogWorkLoop->addEventSource(watchdogTimer);
+     scanSource = IOTimerEventSource::timerEventSource(this, &fakeScanDone);
++#ifdef AIRPORT_WCL
++    if (!scanSource || _fWorkloop->addEventSource(scanSource) != kIOReturnSuccess) {
++        super::stop(provider);
++        releaseAll();
++        return false;
++    }
++#else
+     _fWorkloop->addEventSource(scanSource);
++#endif
+     scanSource->enable();
+ 
+     fNetIf = new AirportItlwmSkywalkInterface;
++#ifdef AIRPORT_WCL
++    if (!fNetIf || !static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->init(this)) {
++#else
+     if (!fNetIf->init(this)) {
++#endif
+         XYLog("Skywalk interface init fail\n");
+         super::stop(provider);
+         releaseAll();
+@@ -268,13 +386,15 @@
+     }
+     fNetIf->setInterfaceRole(1);
+     fNetIf->setInterfaceId(1);
+-    
++
++#ifndef AIRPORT_WCL
+     if (!initCCLogs()) {
+         XYLog("CCLog init fail\n");
+         super::stop(provider);
+         releaseAll();
+         return false;
+     }
++#endif
+     if (!fNetIf->attach(this)) {
+         XYLog("attach to service fail\n");
+         super::stop(provider);
+@@ -287,7 +407,13 @@
+         releaseAll();
+         return false;
+     }
+-    if (!IONetworkController::attachInterface((IONetworkInterface **)&bsdInterface, true)) {
++    if (!IONetworkController::attachInterface((IONetworkInterface **)&bsdInterface,
++#ifdef AIRPORT_WCL
++                                             false
++#else
++                                             true
++#endif
++                                             )) {
+         XYLog("attach to IONetworkController interface fail\n");
+         super::stop(provider);
+         releaseAll();
+@@ -300,6 +426,25 @@
+         releaseAll();
+         return false;
+     }
++#ifdef AIRPORT_WCL
++    fNetIf->mExpansionData->fRegistrationInfo = (struct IOSkywalkNetworkInterface::RegistrationInfo *)IOMalloc(sizeof(struct IOSkywalkNetworkInterface::RegistrationInfo));
++    fNetIf->mExpansionData2->fRegistrationInfo = (struct IOSkywalkEthernetInterface::RegistrationInfo *)IOMalloc(sizeof(struct IOSkywalkEthernetInterface::RegistrationInfo));
++    if (!fNetIf->mExpansionData->fRegistrationInfo || !fNetIf->mExpansionData2->fRegistrationInfo) {
++        super::stop(provider);
++        releaseAll();
++        return false;
++    }
++    memcpy(fNetIf->mExpansionData->fRegistrationInfo, &registInfo, sizeof(registInfo));
++    memcpy(fNetIf->mExpansionData2->fRegistrationInfo, &registInfo, sizeof(registInfo));
++    if (fNetIf->getInterfaceRole() == 1)
++        fNetIf->deferBSDAttach(true);
++    if (!fNetIf->start(this)) {
++        super::stop(provider);
++        releaseAll();
++        return false;
++    }
++
++#else
+     if (!fNetIf->initRegistrationInfo(&registInfo, 1, sizeof(registInfo))) {
+         XYLog("initRegistrationInfo fail\n");
+         super::stop(provider);
+@@ -313,10 +458,14 @@
+     if (fNetIf->getInterfaceRole() == 1)
+         fNetIf->deferBSDAttach(true);
+     fNetIf->start(this);
+-    
++
++#endif
+     setLinkStatus(kIONetworkLinkValid);
+     if (TAILQ_EMPTY(&fHalService->get80211Controller()->ic_ess))
+         fHalService->get80211Controller()->ic_flags |= IEEE80211_F_AUTO_JOIN;
++#ifdef AIRPORT_WCL
++    bsdInterface->registerService();
++#endif
+     registerService();
+     return true;
+ }
+@@ -325,6 +474,10 @@
+ {
+     XYLog("%s\n", __PRETTY_FUNCTION__);XYLog("%s\n", __PRETTY_FUNCTION__);
+     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
++#ifdef AIRPORT_WCL
++    if (fNetIf)
++        static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->stopWCL();
++#endif
+     super::stop(provider);
+     disableAdapter(bsdInterface);
+     setLinkStatus(kIONetworkLinkValid);
+@@ -364,12 +517,26 @@
+     return _fWorkloop != 0;
+ }
+ 
++#ifdef AIRPORT_WCL
++IOWorkLoop *AirportItlwm::getWorkLoop() const
++{
++    return _fWorkloop;
++}
++#endif
++
+ IO80211WorkQueue *AirportItlwm::getWorkQueue()
++#ifdef AIRPORT_WCL
++const
++#endif
+ {
+     return _fWorkloop;
+ }
+ 
++#ifdef AIRPORT_WCL
++CommonFaultReporter *AirportItlwm::getFaultReporterFromDriver()
++#else
+ void *AirportItlwm::getFaultReporterFromDriver()
++#endif
+ {
+     return driverFaultReporter;
+ }
+@@ -396,12 +563,12 @@
+ {
+     IONetworkData *nd;
+     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+-    
++
+     if (super::configureInterface(netif) == false) {
+         XYLog("super failed\n");
+         return false;
+     }
+-    
++
+     nd = netif->getParameter(kIONetworkStatsKey);
+     if (!nd || !(fpNetStats = (IONetworkStats *)nd->getBuffer())) {
+         XYLog("network statistics buffer unavailable?\n");
+@@ -411,9 +578,16 @@
+     ether_ifattach(ifp, OSDynamicCast(IOEthernetInterface, netif));
+     fpNetStats->collisions = 0;
+ #ifdef __PRIVATE_SPI__
++#ifdef AIRPORT_WCL
++    if (netif->configureOutputPullModel(fHalService->getDriverInfo()->getTxQueueSize(),
++        kIONetworkWorkLoopSynchronous, 0,
++        IOEthernetInterface::kOutputPacketSchedulingModelNormal, 0) != kIOReturnSuccess)
++        return false;
++#else
+     netif->configureOutputPullModel(fHalService->getDriverInfo()->getTxQueueSize(), 0, 0, IOEthernetInterface::kOutputPacketSchedulingModelNormal, 0);
+ #endif
+-    
++#endif
++
+     return true;
+ }
+ 
+@@ -438,7 +612,7 @@
+         XYLog("Cannot allocate OSDictionary\n");
+         return false;
+     }
+-    
++
+     medium = IONetworkMedium::medium(kIOMediumIEEE80211, 54000000);
+     IONetworkMedium::addMedium(mediumDict, medium);
+     medium->release();
+@@ -448,7 +622,7 @@
+     medium = IONetworkMedium::medium(kIOMediumIEEE80211None, 0);
+     IONetworkMedium::addMedium(mediumDict, medium);
+     medium->release();
+-    
++
+     bool result = publishMediumDictionary(mediumDict);
+     if (!result) {
+         XYLog("Cannot publish medium dictionary!\n");
+@@ -496,6 +670,12 @@
+ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3)
+ {
+     AirportItlwm *that = OSDynamicCast(AirportItlwm, target);
++#ifdef AIRPORT_WCL
++    that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
++    static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->handleWCLLink(
++        (IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
++    return kIOReturnSuccess;
++#else
+     IOReturn ret = that->fNetIf->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
+     that->fNetIf->setRunningState((IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
+     that->fNetIf->postMessage(APPLE80211_M_LINK_CHANGED, NULL, 0, false);
+@@ -508,6 +688,7 @@
+     }
+     that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
+     return ret;
++#endif
+ }
+ 
+ #ifdef __PRIVATE_SPI__
+@@ -515,14 +696,38 @@
+ {
+     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+     mbuf_t m = NULL;
++#ifdef AIRPORT_WCL
++    if (!ifp->if_snd.queue)
++        return kIOReturnNoResources;
++    if (!ifq_empty(&ifp->if_snd))
++        (*ifp->if_start)(ifp);
++    const uint32_t capacity = ifp->if_snd.queue->getCapacity();
++    const uint32_t queued = ifq_len(&ifp->if_snd);
++    if (ifq_is_oactive(&ifp->if_snd) || queued >= capacity)
++        return kIOReturnNoResources;
++    const uint32_t count = MIN(32U, capacity - queued);
++    if (interface->dequeueOutputPackets(count, &m) != kIOReturnSuccess || !m)
++        return kIOReturnSuccess;
++    while (m) {
++        mbuf_t next = mbuf_nextpkt(m);
++        mbuf_setnextpkt(m, NULL);
++        enqueuePacket(m);
++        m = next;
++    }
++    (*ifp->if_start)(ifp);
+     if (ifq_is_oactive(&ifp->if_snd))
+         return kIOReturnNoResources;
++    return kIOReturnSuccess;
++#else
++    if (ifq_is_oactive(&ifp->if_snd))
++        return kIOReturnNoResources;
+     while (kIOReturnSuccess == interface->dequeueOutputPackets(1, &m)) {
+         if (outputPacket(m, NULL)!= kIOReturnOutputSuccess ||
+             ifq_is_oactive(&ifp->if_snd))
+             return kIOReturnNoResources;
+     }
+     return kIOReturnSuccess;
++#endif
+ }
+ 
+ IOReturn AirportItlwm::networkInterfaceNotification(
+@@ -537,8 +742,45 @@
+ 
+ extern const char* hexdump(uint8_t *buf, size_t len);
+ 
++#ifdef AIRPORT_WCL
+ UInt32 AirportItlwm::outputPacket(mbuf_t m, void *param)
+ {
++    IOReturn status = _fCommandGate ? _fCommandGate->runAction(outputPacketGated, m) : kIOReturnNotReady;
++    if (status != kIOReturnOutputSuccess && status != kIOReturnOutputDropped) {
++        if (m && mbuf_type(m) != MBUF_TYPE_FREE)
++            freePacket(m);
++        return kIOReturnOutputDropped;
++    }
++    return status;
++}
++
++IOReturn AirportItlwm::outputPacketGated(OSObject *owner, void *arg0, void *, void *, void *)
++{
++    auto self = static_cast<AirportItlwm *>(owner);
++    UInt32 status = self->enqueuePacket(static_cast<mbuf_t>(arg0));
++    auto ifp = &self->fHalService->get80211Controller()->ic_ac.ac_if;
++    if (ifp->if_snd.queue)
++        (*ifp->if_start)(ifp);
++    return status;
++}
++
++UInt32 AirportItlwm::enqueuePacket(mbuf_t m)
++{
++    auto ic = fHalService->get80211Controller();
++    auto ifp = &ic->ic_ac.ac_if;
++    if (ic->ic_state == IEEE80211_S_RUN && ifp->if_snd.queue &&
++        m && mbuf_type(m) != MBUF_TYPE_FREE && (mbuf_flags(m) & MBUF_PKTHDR) &&
++        ifp->if_snd.queue->lockEnqueue(m))
++        return kIOReturnOutputSuccess;
++    if (ifp->netStat)
++        ++ifp->netStat->outputErrors;
++    if (m && mbuf_type(m) != MBUF_TYPE_FREE)
++        freePacket(m);
++    return kIOReturnOutputDropped;
++}
++#else
++UInt32 AirportItlwm::outputPacket(mbuf_t m, void *param)
++{
+ //    XYLog("%s\n", __FUNCTION__);
+     IOReturn ret = kIOReturnOutputSuccess;
+     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+@@ -579,6 +821,7 @@
+     (*ifp->if_start)(ifp);
+     return ret;
+ }
++#endif
+ 
+ const OSString * AirportItlwm::newVendorString() const
+ {
+@@ -604,8 +847,37 @@
+ {
+     if (!fNetIf || !addrP)
+         return kIOReturnError;
++#ifdef AIRPORT_WCL
++    const UInt8 *address = static_cast<const UInt8 *>(addrP);
++    auto ic = fHalService->get80211Controller();
++    bool initializing = (ic->ic_if.if_flags & IFF_UP) && !(ic->ic_if.if_flags & IFF_RUNNING);
++    auto update = AirportWCL::planMacUpdate(ic->ic_myaddr, address, addrBytes, initializing);
++    if (update == AirportWCL::MacUpdate::Invalid)
++        return kIOReturnBadArgument;
++    if (update == AirportWCL::MacUpdate::Busy) {
++        return kIOReturnBusy;
++    }
++    if (!bsdInterface || !bsdInterface->getIfnet())
++        return kIOReturnNotReady;
++    // WCL calls this directly, bypassing IOEthernetInterface's normal MAC ioctl.
++    // Update the BSD address used by DHCP/ARP as well as the firmware address.
++    errno_t error = ifnet_set_lladdr(bsdInterface->getIfnet(), address, addrBytes);
++    if (error)
++        return kIOReturnError;
++    bsdInterface->setProperty(kIOMACAddress, const_cast<UInt8 *>(address), addrBytes);
++    // WCL replays the current address after every driver-available notification.
++    // Keep BSD synchronized, but do not restart firmware for a replay.
++    if (update == AirportWCL::MacUpdate::Unchanged) {
++        return kIOReturnSuccess;
++    }
++#endif
+     if_setlladdr(&fHalService->get80211Controller()->ic_ac.ac_if, (const UInt8 *)addrP);
++#ifdef AIRPORT_WCL
++    if (ic->ic_if.if_flags & IFF_RUNNING) {
++        ic->ic_wcl_mac_reconfig = true;
++#else
+     if (fHalService->get80211Controller()->ic_state > IEEE80211_S_INIT) {
++#endif
+         fHalService->disable(bsdInterface);
+         fHalService->enable(bsdInterface);
+     }
+@@ -680,7 +952,7 @@
+ {
+     uint32_t caps = fHalService->get80211Controller()->ic_caps;
+     memset(cd, 0, sizeof(struct apple80211_capability_data));
+-    
++
+     if (caps & IEEE80211_C_WEP)
+         cd->capabilities[0] |= 1 << APPLE80211_CAP_WEP;
+     if (caps & IEEE80211_C_RSN)
+@@ -693,7 +965,7 @@
+     // if (caps & IEEE80211_C_HOSTAP)
+     //     cd->capabilities[0] |= 1 << APPLE80211_CAP_HOSTAP;
+     // AES not enabled, like on Apple cards
+-    
++
+     if (caps & IEEE80211_C_SHSLOT)
+         cd->capabilities[1] |= 1 << (APPLE80211_CAP_SHSLOT - 8);
+     if (caps & IEEE80211_C_SHPREAMBLE)
+@@ -708,6 +980,22 @@
+     // WPA not enabled, like on Apple cards
+ 
+     cd->version = APPLE80211_VERSION;
++#ifdef AIRPORT_WCL
++    // WPA2 can use TKIP for group traffic even when unicast uses CCMP.
++    // net80211 handles TKIP/MIC in software; hiding it makes Apple80211
++    // reject these networks before it submits an association request.
++    cd->capabilities[0] = (caps & IEEE80211_C_RSN) ?
++        (1 << APPLE80211_CAP_AES_CCM) | (1 << APPLE80211_CAP_TKIP) : 0;
++    cd->capabilities[1] &= ~(1 << (APPLE80211_CAP_WPA1 - 8));
++    cd->capabilities[5] = 0x40; // Scan completion events.
++    cd->capabilities[2] = (1 << (APPLE80211_CAP_WME - 16)) |
++        (1 << (APPLE80211_CAP_SHORT_GI_40MHZ - 16)) |
++        (1 << (APPLE80211_CAP_SHORT_GI_20MHZ - 16));
++    // Tahoe WCLDeviceConfiguration::isHeSupported reads byte 17, bit 7.
++    // WCL uses this capability together with the BSS HE IE for PHY reporting.
++    if (caps & IEEE80211_C_HE)
++        cd->capabilities[17] |= 0x80;
++#else
+     cd->capabilities[2] = 0xFF; // BURST, WME, SHORT_GI_40MHZ, SHORT_GI_20MHZ, WOW, TSN, ?, ?
+     cd->capabilities[3] = 0x2B;
+     cd->capabilities[5] = 0x40;
+@@ -748,7 +1036,8 @@
+ //    cd->capabilities[8] |= 2;
+ //
+ //    cd->capabilities[11] |= (2 | 4 | 8 | 0x10 | 0x20 | 0x40 | 0x80);
+-    
++
++#endif
+     return kIOReturnSuccess;
+ }
+ 
+@@ -782,7 +1071,7 @@
+ {
+     char user_override_cc[3];
+     const char *cc_fw = fHalService->getDriverInfo()->getFirmwareCountryCode();
+-    
++
+     if (!cd)
+         return kIOReturnError;
+     cd->version = APPLE80211_VERSION;
+@@ -796,11 +1085,23 @@
+ IOReturn AirportItlwm::
+ setCOUNTRY_CODE(OSObject *object, struct apple80211_country_code_data *data)
+ {
++#ifdef AIRPORT_WCL
++    if (!data)
++        return kIOReturnBadArgument;
++    if (data->cc[0] != 'x' && data->cc[0] != 'X' &&
++        memcmp(geo_location_cc, data->cc, sizeof(geo_location_cc)) != 0) {
++        memcpy(geo_location_cc, data->cc, sizeof(geo_location_cc));
++        if (fNetIf)
++            static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->handleWCLEvent(
++                IEEE80211_EVT_COUNTRY_CODE_UPDATE, nullptr);
++    }
++#else
+     XYLog("%s cc=%s\n", __FUNCTION__, data->cc);
+     if (data && data->cc[0] != 120 && data->cc[0] != 88) {
+         memcpy(geo_location_cc, data->cc, sizeof(geo_location_cc));
+         fNetIf->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, NULL, 0, 0);
+     }
++#endif
+     return kIOReturnSuccess;
+ }
+ 
+@@ -823,6 +1124,31 @@
+ setPOWER(OSObject *object,
+                          struct apple80211_power_data *pd)
+ {
++#ifdef AIRPORT_WCL
++    if (!pd)
++        return kIOReturnError;
++    IOLog("itlwm: setPOWER: num_radios[%d]  power_state(0:%u  1:%u  2:%u  3:%u)\n", pd->num_radios, pd->power_state[0], pd->power_state[1], pd->power_state[2], pd->power_state[3]);
++    if (pd->num_radios > 0) {
++        bool isRunning = (fHalService->get80211Controller()->ic_ac.ac_if.if_flags & IFF_RUNNING) != 0;
++        if (pd->power_state[0] == 0) {
++            fHalService->get80211Controller()->ic_wcl_mac_reconfig = false;
++            changePowerStateToPriv(kPowerStateOff);
++            if (fHalService->get80211Controller()->ic_ac.ac_if.if_flags & (IFF_UP | IFF_RUNNING)) {
++                net80211_ifstats(fHalService->get80211Controller());
++                disableAdapter(bsdInterface);
++            }
++        } else {
++            changePowerStateToPriv(kPowerStateOn);
++            if (!isRunning)
++                enableAdapter(bsdInterface);
++            else if (bsdInterface && bsdInterface->getIfnet())
++                ifnet_set_flags(bsdInterface->getIfnet(), IFF_RUNNING, IFF_RUNNING);
++        }
++        power_state = (pd->power_state[0]);
++    }
++
++    return kIOReturnSuccess;
++#else
+     if (!pd)
+         return kIOReturnError;
+     IOLog("itlwm: setPOWER: num_radios[%d]  power_state(0:%u  1:%u  2:%u  3:%u)\n", pd->num_radios, pd->power_state[0], pd->power_state[1], pd->power_state[2], pd->power_state[3]);
+@@ -841,15 +1167,20 @@
+         }
+         power_state = (pd->power_state[0]);
+     }
+-    
++
+     return kIOReturnSuccess;
++#endif
+ }
+ 
+ SInt32 AirportItlwm::apple80211_ioctl(IO80211SkywalkInterface *interface,unsigned long cmd,void *data, bool b1, bool b2)
+ {
+     if (!ml_at_interrupt_context())
+         XYLog("%s cmd: %s b1: %d b2: %d\n", __FUNCTION__, convertApple80211IOCTLToString((unsigned int)cmd), b1, b2);
++#ifdef AIRPORT_WCL
++    return kIOReturnUnsupported;
++#else
+     return super::apple80211_ioctl(interface, cmd, data, b1, b2);
++#endif
+ }
+ 
+ SInt32 AirportItlwm::apple80211SkywalkRequest(UInt request,int cmd,IO80211SkywalkInterface *interface,void *data)
+@@ -868,7 +1199,15 @@
+ 
+ IOReturn AirportItlwm::enableAdapter(IONetworkInterface *netif)
+ {
++#ifdef AIRPORT_WCL
++    IOReturn status = fHalService->enable(netif);
++    if (status != kIOReturnSuccess)
++        return status;
++    if (bsdInterface && bsdInterface->getIfnet())
++        ifnet_set_flags(bsdInterface->getIfnet(), IFF_RUNNING, IFF_RUNNING);
++#else
+     fHalService->enable(netif);
++#endif
+     watchdogTimer->setTimeoutMS(kWatchDogTimerPeriod);
+     watchdogTimer->enable();
+     return kIOReturnSuccess;
+@@ -879,6 +1218,10 @@
+     watchdogTimer->cancelTimeout();
+     watchdogTimer->disable();
+     fHalService->disable(netif);
++#ifdef AIRPORT_WCL
++    if (bsdInterface && bsdInterface->getIfnet())
++        ifnet_set_flags(bsdInterface->getIfnet(), 0, IFF_RUNNING);
++#endif
+ }
+ 
+ IOReturn AirportItlwm::
+@@ -887,7 +1230,7 @@
+     AirportItlwm* dev = OSDynamicCast(AirportItlwm, owner);
+     if (dev == 0)
+         return kIOReturnError;
+-    
++
+     if (arg1 == 0) {
+         if (_fCommandGate->commandSleep(arg0, THREAD_INTERRUPTIBLE) == THREAD_AWAKENED)
+             return kIOReturnSuccess;
+@@ -949,7 +1292,7 @@
+ IOReturn AirportItlwm::setPowerState(unsigned long powerStateOrdinal, IOService *policyMaker)
+ {
+     IOReturn result = IOPMAckImplied;
+-    
++
+     if (pmPowerState == powerStateOrdinal)
+         return result;
+     switch (powerStateOrdinal) {
+@@ -969,7 +1312,7 @@
+                 result = 5000000;
+             }
+             break;
+-            
++
+         default:
+             break;
+     }
+@@ -1021,10 +1364,10 @@
+ IOReturn AirportItlwm::registerWithPolicyMaker(IOService *policyMaker)
+ {
+     IOReturn ret;
+-    
++
+     pmPowerState = kPowerStateOn;
+     pmPolicyMaker = policyMaker;
+-    
++
+     powerOffThreadCall = thread_call_allocate(
+                                             (thread_call_func_t)handleSetPowerStateOff,
+                                             (thread_call_param_t)this);
+--- a/AirportItlwm/AirportItlwmSkywalkInterface.hpp
++++ b/AirportItlwm/AirportItlwmSkywalkInterface.hpp
+@@ -9,260 +9,489 @@
+ #ifndef AirportItlwmSkywalkInterface_hpp
+ #define AirportItlwmSkywalkInterface_hpp
+ 
++#ifdef AIRPORT_WCL
++#include "WCL/WCL.hpp"
++#endif
++
+ #include <Airport/Apple80211.h>
+ 
++#ifdef AIRPORT_WCL
++#define AIRPORT_SKYWALK_OVERRIDE
++#else
++#define AIRPORT_SKYWALK_OVERRIDE override
++#endif
++
+ class AirportItlwmSkywalkInterface : public IO80211InfraProtocol {
+     OSDeclareDefaultStructors(AirportItlwmSkywalkInterface)
+     
+ public:
+-    virtual bool init(IOService *) override;
+-//    virtual ifnet_t getBSDInterface(void) override;
++#ifdef AIRPORT_WCL
++    IOReturn getBSS_BLACKLIST(bss_blacklist*) override { return kIOReturnUnsupported; }
++    IOReturn getHE_COUNTERS(apple80211_he_counters_ctl*) override { return kIOReturnUnsupported; }
++    IOReturn getWCL_WNM_OFFLOAD(apple80211_wcl_wnm_offload_t*) override { return kIOReturnUnsupported; }
++    IOReturn getFW_CLOCK_INFO(apple80211_fw_clock_info*) override { return kIOReturnUnsupported; }
++    IOReturn getTIMESYNC_STATS(apple80211_timesync_stats*) override { return kIOReturnUnsupported; }
++    IOReturn getSYSTEM_SLEEP_CONFIG(apple80211_system_sleep_config*) override { return kIOReturnUnsupported; }
++#if __IO80211_TARGET != __MAC_15_2
++    IOReturn getSMARTCCA_OPMODE(apple80211_smartcca_opmode*) override { return kIOReturnUnsupported; }
++    IOReturn getLQM_STATISTICS(apple80211_lqm_statistics*) override { return kIOReturnUnsupported; }
++    IOReturn getDEVICE_ORIENTATION(apple80211_device_orientation*) override { return kIOReturnUnsupported; }
++    IOReturn getACCESSORY_STATE(apple80211_device_accessory_info*) override { return kIOReturnUnsupported; }
++    IOReturn getP2P_DEVICE_CAPABILITY(apple80211_p2p_device_capability*) override { return kIOReturnUnsupported; }
++    IOReturn getPOWERTABLE_VERSION(apple80211_powertable_version_data*) override { return kIOReturnUnsupported; }
++#endif
++    IOReturn setCLEAR_PMKSA_CACHE(void*) override;
++    IOReturn setDYNAMIC_RSSI_WINDOW_CONFIG(apple80211_dynamic_rssi_window_config*) override { return kIOReturnUnsupported; }
++    IOReturn setBSS_BLACKLIST(bss_blacklist*) override { return kIOReturnUnsupported; }
++    IOReturn setWCL_LEGACY_ROAM_PROFILE_CONFIG(apple80211_legacy_roam_profile_config*) override { return kIOReturnUnsupported; }
++    IOReturn setWCL_ARP_MODE(apple80211_wcl_arp_mode*) override { return kIOReturnUnsupported; }
++    IOReturn setWCL_QOS_PARAMS(apple80211_wcl_qos_params*) override { return kIOReturnUnsupported; }
++    IOReturn setVOICE_IND_STATE(apple80211_voice_ind_state*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_ACCESSORY_POWER_LIMIT_WIFI_ENH(apple80211_mws_accessory_power_limit*) override { return kIOReturnUnsupported; }
++    IOReturn setPOWER_PROFILE(apple80211_power_profile*) override { return kIOReturnUnsupported; }
++    IOReturn setHEARTBEAT(void*) override { return kIOReturnUnsupported; }
++    IOReturn setINTERFACE_SETTING(apple80211_interface_setting*) override { return kIOReturnUnsupported; }
++    IOReturn setBYPASS_TX_POWER_CAP(apple80211_bypass_tx_power_cap*) override { return kIOReturnUnsupported; }
++    IOReturn setFACETIME_WIFICALLING_PARAMS(apple80211_facetime_wificalling_params*) override { return kIOReturnUnsupported; }
++    IOReturn setIPV4_PARAMS(apple80211_ipv4_params*) override { return kIOReturnUnsupported; }
++    IOReturn setWCL_WNM_OPS(apple80211_wcl_wnm_config_t*) override { return kIOReturnUnsupported; }
++    IOReturn setWCL_WNM_OFFLOAD(apple80211_wcl_wnm_offload_t*) override { return kIOReturnUnsupported; }
++    IOReturn setWCL_LIMITED_AGGREGATION(apple80211_limited_aggregation_config*) override { return kIOReturnUnsupported; }
++    IOReturn setWCL_BCN_MUTE_CONFIG(apple80211_bcn_mute_config*) override { return kIOReturnUnsupported; }
++    IOReturn setEAP_FILTER_CONFIG(apple80211_eap_filter_config*) override { return kIOReturnUnsupported; }
++    IOReturn setWOW_LOW_POWER_MODE(apple80211_wow_low_power_mode*) override { return kIOReturnUnsupported; }
++    IOReturn setDUAL_POWER_MODE(apple80211_dual_power_mode_params*) override { return kIOReturnUnsupported; }
++    IOReturn setWCL_UPDATE_FAST_LANE(apple80211_fastlane*) override;
++    IOReturn setWCL_ASSOCIATED_SLEEP(apple80211_associated_sleep_config*) override { return kIOReturnUnsupported; }
++    IOReturn setCONGESTION_CTRL_IND(apple80211_congestion_control_indication*) override { return kIOReturnUnsupported; }
++    IOReturn setSTAND_ALONE_MODE_STATE(apple80211_standalone_state*) override { return kIOReturnUnsupported; }
++    IOReturn setIPV6_PARAMS(apple80211_ipv6_params*) override { return kIOReturnUnsupported; }
++    IOReturn setINFRA_ENUMERATED(apple80211_infra_enumerated*) override { return kIOReturnUnsupported; }
++    IOReturn setLMTPC_CONFIG(apple80211_lmtpc_config*) override { return kIOReturnUnsupported; }
++    IOReturn setTRAFFIC_ENG_PARAMS(apple80211_traffic_eng_params*) override { return kIOReturnUnsupported; }
++    IOReturn setLE_SCAN_PARAM(apple80211_le_scan_params*) override { return kIOReturnUnsupported; }
++    IOReturn setTIMESYNC_GPIO(apple80211_timesync_gpio*) override { return kIOReturnUnsupported; }
++    IOReturn setHOST_CLOCK_INFO(apple80211_host_clock_info*) override { return kIOReturnUnsupported; }
++    IOReturn setFW_CLOCK_SOURCE(apple80211_fw_clock_source*) override { return kIOReturnUnsupported; }
++    IOReturn setTIMESYNC_TX_POLICY(apple80211_timesync_tx_policy*) override { return kIOReturnUnsupported; }
++    IOReturn setTIMESYNC_RX_POLICY(apple80211_timesync_rx_policy*) override { return kIOReturnUnsupported; }
++    IOReturn setTIMESTAMPING_EN(apple80211_timestamping_en*) override { return kIOReturnUnsupported; }
++    IOReturn setWCL_SOI_CONFIG(appl80211_sleep_on_inactivity_config*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_TIME_SHARING_WIFI_ENH(apple80211_mws_time_sharing*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_WIFI_TYPE_7_BITMAP_WIFI_ENH(apple80211_mws_wifi_channel_bitmap*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_COEX_BITMAP_WIFI_ENH(apple80211_mws_wifi_channel_bitmap*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_DISABLE_OCL_BITMAP_WIFI_ENH(apple80211_mws_wifi_channel_bitmap*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_RFEM_CONFIG_WIFI_ENH(apple80211_mws_rfem_config*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_ASSOC_PROTECTION_BITMAP_WIFI_ENH(apple80211_mws_wifi_channel_bitmap*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_SCAN_FREQ_WIFI_ENH(apple80211_mws_scan_freq*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_SCAN_FREQ_MODE_WIFI_ENH(apple80211_mws_scan_freq_mode*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_CONDITION_ID_BITMAP_WIFI_ENH(apple80211_mws_condition_id_config*) override { return kIOReturnUnsupported; }
++    IOReturn setMWS_ANTENNA_SELECTION_WIFI_ENH(apple80211_mws_antenna_selection*) override { return kIOReturnUnsupported; }
++    IOReturn setNDD_REQ(apple80211_ndd_data*) override { return kIOReturnUnsupported; }
++    IOReturn setDBRG_ENTROPY(apple80211_drbg_entropy*) override { return kIOReturnUnsupported; }
++    IOReturn setSDB_ENABLE(apple80211_sdb_enable*) override { return kIOReturnUnsupported; }
++#if __IO80211_TARGET != __MAC_15_2
++    IOReturn setBTCOEX_EXT_PROFILE(apple80211_btcoex_ext_profile*) override { return kIOReturnUnsupported; }
++    IOReturn setDEVICE_ORIENTATION(apple80211_device_orientation*) override { return kIOReturnUnsupported; }
++    IOReturn setACCESSORY_STATE(apple80211_device_accessory_info*) override { return kIOReturnUnsupported; }
++    IOReturn setOS_ELIGIBILITY(apple80211_os_eligibility*) override { return kIOReturnUnsupported; }
++    IOReturn setTX_MODE_CONFIG(apple80211_tx_mode_config*) override { return kIOReturnUnsupported; }
++    IOReturn setMITIGATE_INTERFERENCE(apple80211_mitigate_interference*) override { return kIOReturnUnsupported; }
++    IOReturn setMacAddress(mloAddrArray &) override;
++#endif
++    IOReturn getROAM_PROFILE(apple80211_roam_profile_all_bands *) override { return kIOReturnUnsupported; }
++    IOReturn setROAM_PROFILE(apple80211_roam_profile_all_bands *) override { return kIOReturnUnsupported; }
++#if __IO80211_TARGET != __MAC_15_2
++    IOReturn setWCL_JOIN_ABORT(apple80211_wcl_abort_join *) override;
++#endif
++    IOReturn setWCL_ASSOCIATE(apple80211AssocCandidates *) override;
++#if __IO80211_TARGET == __MAC_15_2
++    IOReturn setMacAddress(ether_addr &) override;
++    IOReturn getWIFI_BT_5G_POLICY(apple80211_wifi_bt_5g_policy_t *) override { return kIOReturnUnsupported; }
++    IOReturn setWIFI_BT_5G_POLICY(apple80211_wifi_bt_5g_policy_t *) override { return kIOReturnUnsupported; }
++#endif
++#endif
++
++    virtual bool init(IOService *) AIRPORT_SKYWALK_OVERRIDE;
++//    virtual ifnet_t getBSDInterface(void) AIRPORT_SKYWALK_OVERRIDE;
+     
+     void associateSSID(uint8_t *ssid, uint32_t ssid_len, const struct ether_addr &bssid, uint32_t authtype_lower, uint32_t authtype_upper, uint8_t *key, uint32_t key_len, int key_index);
+     void setPTK(const u_int8_t *key, size_t key_len);
+     void setGTK(const u_int8_t *key, size_t key_len, u_int8_t kid, u_int8_t *rsc);
+     
+ public:
+-    virtual IOReturn getSSID(apple80211_ssid_data *) override;
+-    virtual IOReturn getAUTH_TYPE(apple80211_authtype_data *) override;
+-    virtual IOReturn getCHANNEL(apple80211_channel_data *) override;
+-    virtual IOReturn getPOWERSAVE(apple80211_powersave_data *) override;
+-    virtual IOReturn getTXPOWER(apple80211_txpower_data *) override;
+-    virtual IOReturn getRATE(apple80211_rate_data *) override;
+-    virtual IOReturn getBSSID(apple80211_bssid_data *) override;
+-    virtual IOReturn getSCAN_RESULT(apple80211_scan_result *) override;
+-    virtual IOReturn getSTATE(apple80211_state_data *) override;
+-    virtual IOReturn getPHY_MODE(apple80211_phymode_data *) override;
+-    virtual IOReturn getOP_MODE(apple80211_opmode_data *) override;
+-    virtual IOReturn getRSSI(apple80211_rssi_data *) override;
+-    virtual IOReturn getNOISE(apple80211_noise_data *) override;
+-    virtual IOReturn getSUPPORTED_CHANNELS(apple80211_sup_channel_data *) override;
+-    virtual IOReturn getLOCALE(apple80211_locale_data *) override;
+-    virtual IOReturn getDEAUTH(apple80211_deauth_data *) override;
+-    virtual IOReturn getRATE_SET(apple80211_rate_set_data *) override;
+-    virtual IOReturn getDTIM_INT(apple80211_dtim_int_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getSTATION_LIST(apple80211_sta_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getRSN_IE(apple80211_rsn_ie_data *) override;
+-    virtual IOReturn getAP_IE_LIST(apple80211_ap_ie_data *) override;
+-    virtual IOReturn getSTATS(apple80211_stats_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getASSOCIATION_STATUS(apple80211_assoc_status_data *) override;
+-    virtual IOReturn getGUARD_INTERVAL(apple80211_guard_interval_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getMCS(apple80211_mcs_data *) override;
+-    virtual IOReturn getMCS_INDEX_SET(apple80211_mcs_index_set_data *) override;
+-    virtual IOReturn getWOW_PARAMETERS(apple80211_wow_parameter_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWOW_ENABLED(apple80211_state_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getPID_LOCK(apple80211_state_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getSTA_IE_LIST(apple80211_sta_ie_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getSTA_STATS(apple80211_sta_stats_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getBT_COEX_FLAGS(apple80211_state_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCURRENT_NETWORK(apple80211_scan_result *) override;
+-    virtual IOReturn getRSSI_BOUNDS(apple80211_rssi_bounds_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getPOWER_DEBUG_INFO(apple80211_power_debug_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getHT_CAPABILITY(apple80211_ht_capability *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getLINK_CHANGED_EVENT_DATA(apple80211_link_changed_event_data *) override;
+-    virtual IOReturn getEXTENDED_STATS(apple80211_extended_stats *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getBEACON_PERIOD(apple80211_beacon_period_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getVHT_MCS_INDEX_SET(apple80211_vht_mcs_index_set_data *) override;
+-    virtual IOReturn getMCS_VHT(apple80211_mcs_vht_data *) override;
+-    virtual IOReturn getGAS_RESULTS(apple80211_gas_result_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCHANNELS_INFO(apple80211_channels_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getVHT_CAPABILITY(apple80211_vht_capability *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getBGSCAN_CACHE_RESULTS(apple80211_bgscan_cached_network_data_list *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getROAM_PROFILE(apple80211_roam_profile_band_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCHIP_COUNTER_STATS(apple80211_chip_stats *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getDBG_GUARD_TIME_PARAMS(apple80211_dbg_guard_time_params *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getLEAKY_AP_STATS_MODE(apple80211_leaky_ap_setting *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCOUNTRY_CHANNELS(apple80211_country_channel_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getPRIVATE_MAC(apple80211_private_mac_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getRANGING_ENABLE(apple80211_ranging_enable_request_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getRANGING_START(apple80211_ranging_start_request_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getAWDL_RSDB_CAPS(apple80211_rsdb_capability *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getTKO_PARAMS(apple80211_tko_params *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getTKO_DUMP(apple80211_tko_dump *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getBTCOEX_PROFILE(apple80211_btcoex_profile *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getTRAP_INFO(apple80211_trap_info_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getTHERMAL_INDEX(apple80211_thermal_index_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getMAX_NSS_FOR_AP(apple80211_btcoex_max_nss_for_ap_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getPOWER_BUDGET(apple80211_power_budget_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getOFFLOAD_TCPKA_ENABLE(apple80211_offload_tcpka_enable_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getRANGING_CAPS(apple80211_ranging_capabilities_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getSUPPRESS_SCANS(apple80211_suppress_scans_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getHOST_AP_MODE_HIDDEN(apple80211_host_ap_mode_hidden_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getLQM_CONFIG(apple80211_lqm_config_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getTRAP_CRASHTRACER_MINI_DUMP(apple80211_trap_mini_dump_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getHE_CAPABILITY(apple80211_he_capability *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getBEACON_INFO(apple80211_beacon_info_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getSOFTAP_PARAMS(apple80211_softap_params *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCHIP_POWER_RANGE(apple80211_chip_power_limit *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getSOFTAP_STATS(apple80211_softap_stats *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getNSS(apple80211_nss_data *) override;
+-    virtual IOReturn getHW_ADDR(apple80211_hw_mac_address *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getHE_MCS_INDEX_SET(apple80211_he_mcs_index_set_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCHIP_DIAGS(appl80211_chip_diags_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getHP2P_CTRL(apple80211_hp2p_ctrl *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getREQUEST_BSS_BLACKLIST(void *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getASSOC_READY_STATUS(apple80211_assoc_ready *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getTXRX_CHAIN_INFO(apple80211_txrx_chain_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getMIMO_STATUS(apple80211_mimo_status *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCUR_PMK(apple80211_pmk *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getDYNSAR_DETAIL(apple80211_dynsar_detail *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getRANDOMISATION_STATUS(apple80211_mac_randomisation_status *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCOUNTRY_CHANNELS_INFO(apple80211_channels_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getLQM_SUMMARY(apple80211_lqm_summary *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCOLOCATED_NETWORK_SCOPE_ID(apple80211_colocated_network_scope_id *) override;
+-    virtual IOReturn getBEACON_SCAN_CACHE_REQ(apple80211_scan_result *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getSLOW_WIFI_FEATURE_ENABLED(apple80211_slow_wifi_feature_enabled *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCCA(apple80211_interface_cca_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getRX_RATE(apple80211_rate_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getTIMESYNC_INFO(apple80211_timesync_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getSENSING_DATA(apple80211_sensing_data_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getCOUNTRY_BAND_SUPPORT(apple80211_country_band_support *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_FW_HOT_CHANNELS(apple80211_fw_hot_channels *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_LOW_LATENCY_INFO(apple80211_low_latency_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_BSS_INFO(apple80211_beacon_msg *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_GET_TX_BLANKING_STATUS(uint *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getSSID_TRANSITION_SUPPORT(apple80211_ssid_transition_feature_enabled *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_VALID_CHANNEL_COUNT(unsigned long *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_P2P_STATUS_FOR_SCAN(p2pStatusForScan *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_CHANNELS_INFO(apple80211ChannelInfo *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getP2P_STEERING_METRIC(apple80211_p2p_steering_metrics *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getRSN_XE(apple80211_rsn_xe_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getSIB_COEX_STATUS(apple80211_sib_coex_status *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWCL_BGSCAN_CACHE_RESULT(apple80211_bgscan_cached_network_data_list *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getWIFI_NOISE_PER_ANT(apple80211_noise_per_ant_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn getBLOCKED_BANDS(apple80211_blocked_bands *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSSID(apple80211_ssid_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setAUTH_TYPE(apple80211_authtype_data *) override;
+-    virtual IOReturn setCIPHER_KEY(apple80211_key *) override;
+-    virtual IOReturn setCHANNEL(apple80211_channel_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setPOWERSAVE(apple80211_powersave_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setTXPOWER(apple80211_txpower_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setRATE(apple80211_rate_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSCAN_REQ(apple80211_scan_data *) override;
+-    virtual IOReturn setASSOCIATE(apple80211_assoc_data *) override;
+-    virtual IOReturn setDISASSOCIATE(apple80211_disassoc_data *) override;
+-    virtual IOReturn setIBSS_MODE(apple80211_network_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setHOST_AP_MODE(apple80211_network_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setAP_MODE(apple80211_apmode_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setDEAUTH(apple80211_deauth_data *) override;
+-    virtual IOReturn setTX_ANTENNA(void *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setANTENNA_DIVERSITY(void *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setRSN_IE(apple80211_rsn_ie_data *) override;
+-    virtual IOReturn setBACKGROUND_SCAN(apple80211_bgscan_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWOW_PARAMETERS(apple80211_wow_parameter_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWOW_ENABLED(apple80211_state_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setPID_LOCK(apple80211_state_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSTA_AUTHORIZE(apple80211_sta_authorize_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSTA_DISASSOCIATE(apple80211_sta_disassoc_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSTA_DEAUTH(apple80211_sta_disassoc_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setRSN_CONF(apple80211_rsn_conf_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setIE(apple80211_ie_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWOW_TEST(apple80211_wow_test_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSCANCACHE_CLEAR(void *) override;
+-    virtual IOReturn setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setBT_COEX_FLAGS(apple80211_state_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setROAM(apple80211_sta_roam_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setHT_CAPABILITY(apple80211_ht_capability *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setAWDL_FORCED_ROAM_CONFIG(apple80211_awdl_forced_roam_config *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setOFFLOAD_ARP(apple80211_offload_arp_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setOFFLOAD_NDP(apple80211_offload_ndp_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setOFFLOAD_SCAN(apple80211_offload_scan_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setGAS_REQ(apple80211_gas_query_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setGAS_START(apple80211_gas_query_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setGAS_SET_PEER(apple80211_gas_peer_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setVHT_CAPABILITY(apple80211_vht_capability *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setROAM_PROFILE(apple80211_roam_profile_band_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setAWDL_ENABLE_ROAMING(void *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setDBG_GUARD_TIME_PARAMS(apple80211_dbg_guard_time_params *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setLEAKY_AP_STATS_MODE(apple80211_leaky_ap_setting *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setPRIVATE_MAC(apple80211_private_mac_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setRESET_CHIP(apple80211_reset_command *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setCRASH(apple80211_crash_command *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setRANGING_ENABLE(apple80211_ranging_enable_request_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setRANGING_START(apple80211_ranging_start_request_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setTKO_PARAMS(apple80211_tko_params *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setBTCOEX_PROFILE(apple80211_btcoex_profile *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setTHERMAL_INDEX(apple80211_thermal_index_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setPOWER_BUDGET(apple80211_power_budget_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setOFFLOAD_TCPKA_ENABLE(apple80211_offload_tcpka_enable_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSUPPRESS_SCANS(apple80211_suppress_scans_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setHOST_AP_MODE_HIDDEN(apple80211_host_ap_mode_hidden_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setLQM_CONFIG(apple80211_lqm_config_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSOFTAP_PARAMS(apple80211_softap_params *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSOFTAP_TRIGGER_CSA(apple80211_softap_csa_params *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSOFTAP_WIFI_NETWORK_INFO_IE(apple80211_softap_wifi_network_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setBTCOEX_DISABLE_ULOFDMA(uint *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSCAN_CONTROL(apple80211_scan_control_params *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setUSB_HOST_NOTIFICATION(apple80211_usb_host_notification_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSET_MAC_ADDRESS(apple80211_set_mac_address *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setHP2P_CTRL(apple80211_hp2p_ctrl *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setABORT_SCAN(apple80211_abort_scan *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSET_PROPERTY(apple80211_set_property_unserialized_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setROAM_CACHE_UPDATE(apple80211_roam_cache_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setPM_MODE(apple80211_pm_mode *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSET_WIFI_ASSERTION_STATE(apple80211_wifi_assertion_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setREASSOCIATE_WITH_CORECAPTURE(apple80211_capture_debug_info_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setLINKDOWN_DEBOUNCE_STATUS(apple80211_linkdown_debounce_status *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSOFTAP_EXTENDED_CAPABILITIES_IE(apple80211_softap_extended_capabilities_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setREALTIME_QOS_MSCS(apple80211_state_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSENSING_ENABLE(apple80211_sensing_enable_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSENSING_DISABLE(apple80211_sensing_disable_t *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setNANPHS_ASSOCIATION(apple80211_nan_link_association_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setNANPHS_TERMINATED(apple80211_nan_link_association_info *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn set6G_MODE(apple80211_6G_mode *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_LEAVE_NETWORK(apple80211_leave_network *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_REASSOC(apple80211_reassoc *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_SET_ROAM_LOCK(apple80211_set_roam_lock *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_ROAM_PROFILE_CONFIG(apple80211_roam_profile_config *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_ROAM_PROFILE_CONFIGV1(apple80211_roam_profile_configV1 *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_ROAM_USER_CACHE(apple80211_user_roam_cache *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_SET_MULTI_AP_ENV(apple80211_set_multi_ap_env *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_SCAN_ABORT(void *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_REAL_TIME_MODE(apple80211_wcl_real_time_mode *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_GARP_MODE(apple80211_wcl_garp_mode *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_JOIN_ABORT(void *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_TRIGGER_CC(triggerCC *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_SCAN_REQ(apple80211ScanRequest *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_ASSOCIATE(apple80211_assoc_candidates *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_PROTECT_IP(apple80211_wcl_protect_ip_mode *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_LINK_UP_DONE(void *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_SET_SCAN_HOME_AWAY_TIME(scanHomeAndAwayTime *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_VOLUNTARY_NETWORK_DISCONNECT(apple80211_wcl_voluntary_network_disconnect *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_LINK_STATE_UPDATE(apple80211_wcl_update_link_state *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setSLOW_WIFI_RECOVERY(void *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setRSN_XE(apple80211_rsn_xe_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_ULOFDMA_STATE(apple80211_wcl_ulofdma_state *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_ACTION_FRAME(apple80211_wcl_action_frame *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_REAL_TIME_POLICY(apple80211_wcl_real_time_policy *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setGAS_ABORT(void *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setOS_FEATURE_FLAGS(apple80211_feature_flags *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setDHCP_RENEWAL_DATA(apple80211_dhcp_renewal_data *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setMOVING_NETWORK(apple80211_network_flags *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setBATTERY_POWERSAVE_CONFIG(apple80211_battery_ps_config *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setMIMO_CONFIG(apple80211_mimo_config *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_CONFIG_BG_MOTIONPROFILE(apple80211_bg_motion_profile *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_CONFIG_BG_NETWORK(apple80211_bg_network *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_CONFIG_BGSCAN(apple80211_bg_scan *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setWCL_CONFIG_BG_PARAMS(apple80211_bg_params *) override { return kIOReturnUnsupported; }
+-    virtual IOReturn setBLOCKED_BANDS(apple80211_blocked_bands *) override { return kIOReturnUnsupported; }
++    virtual IOReturn getSSID(apple80211_ssid_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getAUTH_TYPE(apple80211_authtype_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getCHANNEL(apple80211_channel_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getPOWERSAVE(apple80211_powersave_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getTXPOWER(apple80211_txpower_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getRATE(apple80211_rate_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getBSSID(apple80211_bssid_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getSCAN_RESULT(apple80211_scan_result *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getSTATE(apple80211_state_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getPHY_MODE(apple80211_phymode_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getOP_MODE(apple80211_opmode_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getRSSI(apple80211_rssi_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getNOISE(apple80211_noise_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getSUPPORTED_CHANNELS(apple80211_sup_channel_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getLOCALE(apple80211_locale_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getDEAUTH(apple80211_deauth_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getRATE_SET(apple80211_rate_set_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getDTIM_INT(apple80211_dtim_int_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getSTATION_LIST(apple80211_sta_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getRSN_IE(apple80211_rsn_ie_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getAP_IE_LIST(apple80211_ap_ie_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getSTATS(apple80211_stats_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getASSOCIATION_STATUS(apple80211_assoc_status_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getGUARD_INTERVAL(apple80211_guard_interval_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getMCS(apple80211_mcs_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getMCS_INDEX_SET(apple80211_mcs_index_set_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getWOW_PARAMETERS(apple80211_wow_parameter_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getWOW_ENABLED(apple80211_state_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getPID_LOCK(apple80211_state_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getSTA_IE_LIST(apple80211_sta_ie_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getSTA_STATS(apple80211_sta_stats_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getBT_COEX_FLAGS(apple80211_state_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getCURRENT_NETWORK(apple80211_scan_result *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getRSSI_BOUNDS(apple80211_rssi_bounds_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getPOWER_DEBUG_INFO(apple80211_power_debug_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getHT_CAPABILITY(apple80211_ht_capability *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getLINK_CHANGED_EVENT_DATA(apple80211_link_changed_event_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getEXTENDED_STATS(apple80211_extended_stats *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getBEACON_PERIOD(apple80211_beacon_period_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getVHT_MCS_INDEX_SET(apple80211_vht_mcs_index_set_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getMCS_VHT(apple80211_mcs_vht_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getGAS_RESULTS(apple80211_gas_result_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    IOReturn getCHANNELS_INFO(apple80211_channels_info *) override;
++#else
++    virtual IOReturn getCHANNELS_INFO(apple80211_channels_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn getVHT_CAPABILITY(apple80211_vht_capability *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getBGSCAN_CACHE_RESULTS(apple80211_bgscan_cached_network_data_list *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getROAM_PROFILE(apple80211_roam_profile_band_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getCHIP_COUNTER_STATS(apple80211_chip_stats *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getDBG_GUARD_TIME_PARAMS(apple80211_dbg_guard_time_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getLEAKY_AP_STATS_MODE(apple80211_leaky_ap_setting *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getCOUNTRY_CHANNELS(apple80211_country_channel_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getPRIVATE_MAC(apple80211_private_mac_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getRANGING_ENABLE(apple80211_ranging_enable_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getAWDL_RSDB_CAPS(apple80211_rsdb_capability *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getTKO_PARAMS(apple80211_tko_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getTKO_DUMP(apple80211_tko_dump *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    virtual IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *data) AIRPORT_SKYWALK_OVERRIDE { return getSUPPORTED_CHANNELS(data); }
++#else
++    virtual IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *data) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn getBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getTRAP_INFO(apple80211_trap_info_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getTHERMAL_INDEX(apple80211_thermal_index_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getMAX_NSS_FOR_AP(apple80211_btcoex_max_nss_for_ap_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getPOWER_BUDGET(apple80211_power_budget_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getOFFLOAD_TCPKA_ENABLE(apple80211_offload_tcpka_enable_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getRANGING_CAPS(apple80211_ranging_capabilities_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getSUPPRESS_SCANS(apple80211_suppress_scans_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getHOST_AP_MODE_HIDDEN(apple80211_host_ap_mode_hidden_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getLQM_CONFIG(apple80211_lqm_config_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getTRAP_CRASHTRACER_MINI_DUMP(apple80211_trap_mini_dump_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getHE_CAPABILITY(apple80211_he_capability *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    IOReturn getBEACON_INFO(apple80211_beacon_info_t *) override;
++#else
++    virtual IOReturn getBEACON_INFO(apple80211_beacon_info_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn getSOFTAP_PARAMS(apple80211_softap_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getCHIP_POWER_RANGE(apple80211_chip_power_limit *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getSOFTAP_STATS(apple80211_softap_stats *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getNSS(apple80211_nss_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getHW_ADDR(apple80211_hw_mac_address *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getHE_MCS_INDEX_SET(apple80211_he_mcs_index_set_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getCHIP_DIAGS(appl80211_chip_diags_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getHP2P_CTRL(apple80211_hp2p_ctrl *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getREQUEST_BSS_BLACKLIST(void *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getASSOC_READY_STATUS(apple80211_assoc_ready *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getTXRX_CHAIN_INFO(apple80211_txrx_chain_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getMIMO_STATUS(apple80211_mimo_status *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getCUR_PMK(apple80211_pmk *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getDYNSAR_DETAIL(apple80211_dynsar_detail *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getRANDOMISATION_STATUS(apple80211_mac_randomisation_status *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getCOUNTRY_CHANNELS_INFO(apple80211_channels_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getLQM_SUMMARY(apple80211_lqm_summary *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getCOLOCATED_NETWORK_SCOPE_ID(apple80211_colocated_network_scope_id *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn getBEACON_SCAN_CACHE_REQ(apple80211_scan_result *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getSLOW_WIFI_FEATURE_ENABLED(apple80211_slow_wifi_feature_enabled *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getCCA(apple80211_interface_cca_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getRX_RATE(apple80211_rate_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getTIMESYNC_INFO(apple80211_timesync_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getSENSING_DATA(apple80211_sensing_data_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getCOUNTRY_BAND_SUPPORT(apple80211_country_band_support *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getWCL_FW_HOT_CHANNELS(apple80211_fw_hot_channels *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    virtual IOReturn getWCL_LOW_LATENCY_INFO(apple80211_low_latency_info *) override;
++#else
++    virtual IOReturn getWCL_LOW_LATENCY_INFO(apple80211_low_latency_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++#ifdef AIRPORT_WCL
++    virtual IOReturn getWCL_BSS_INFO(apple80211_beacon_msg *) override;
++#else
++    virtual IOReturn getWCL_BSS_INFO(apple80211_beacon_msg *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++#ifdef AIRPORT_WCL
++    IOReturn getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters *) override;
++#else
++    virtual IOReturn getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn getWCL_GET_TX_BLANKING_STATUS(uint *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getSSID_TRANSITION_SUPPORT(apple80211_ssid_transition_feature_enabled *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    IOReturn getWCL_VALID_CHANNEL_COUNT(unsigned long *);
++#else
++    virtual IOReturn getWCL_VALID_CHANNEL_COUNT(unsigned long *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn getWCL_P2P_STATUS_FOR_SCAN(p2pStatusForScan *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    IOReturn getWCL_CHANNELS_INFO(apple80211ChannelInfo *) override;
++#else
++    virtual IOReturn getWCL_CHANNELS_INFO(apple80211ChannelInfo *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn getP2P_STEERING_METRIC(apple80211_p2p_steering_metrics *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getRSN_XE(apple80211_rsn_xe_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getSIB_COEX_STATUS(apple80211_sib_coex_status *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    virtual IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *) override;
++    IOReturn copyWCLExtendedBss(void *);
++    IOReturn copyWCLChannels(void *);
++    IOReturn copyWCLTrafficCounters(void *);
++#else
++    virtual IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getWCL_BGSCAN_CACHE_RESULT(apple80211_bgscan_cached_network_data_list *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getWIFI_NOISE_PER_ANT(apple80211_noise_per_ant_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn getBLOCKED_BANDS(apple80211_blocked_bands *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSSID(apple80211_ssid_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setAUTH_TYPE(apple80211_authtype_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn setCIPHER_KEY(apple80211_key *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn setCHANNEL(apple80211_channel_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setPOWERSAVE(apple80211_powersave_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setTXPOWER(apple80211_txpower_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setRATE(apple80211_rate_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSCAN_REQ(apple80211_scan_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn setASSOCIATE(apple80211_assoc_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn setDISASSOCIATE(apple80211_disassoc_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn setIBSS_MODE(apple80211_network_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setHOST_AP_MODE(apple80211_network_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setAP_MODE(apple80211_apmode_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setDEAUTH(apple80211_deauth_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn setTX_ANTENNA(void *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setANTENNA_DIVERSITY(void *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setRSN_IE(apple80211_rsn_ie_data *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn setBACKGROUND_SCAN(apple80211_bgscan_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWOW_PARAMETERS(apple80211_wow_parameter_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWOW_ENABLED(apple80211_state_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setPID_LOCK(apple80211_state_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSTA_AUTHORIZE(apple80211_sta_authorize_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSTA_DISASSOCIATE(apple80211_sta_disassoc_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSTA_DEAUTH(apple80211_sta_disassoc_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setRSN_CONF(apple80211_rsn_conf_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setIE(apple80211_ie_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWOW_TEST(apple80211_wow_test_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSCANCACHE_CLEAR(void *) AIRPORT_SKYWALK_OVERRIDE;
++    virtual IOReturn setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setBT_COEX_FLAGS(apple80211_state_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setROAM(apple80211_sta_roam_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setHT_CAPABILITY(apple80211_ht_capability *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setAWDL_FORCED_ROAM_CONFIG(apple80211_awdl_forced_roam_config *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setOFFLOAD_ARP(apple80211_offload_arp_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setOFFLOAD_NDP(apple80211_offload_ndp_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setOFFLOAD_SCAN(apple80211_offload_scan_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setGAS_REQ(apple80211_gas_query_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setGAS_START(apple80211_gas_query_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setGAS_SET_PEER(apple80211_gas_peer_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setVHT_CAPABILITY(apple80211_vht_capability *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setROAM_PROFILE(apple80211_roam_profile_band_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setAWDL_ENABLE_ROAMING(void *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setDBG_GUARD_TIME_PARAMS(apple80211_dbg_guard_time_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setLEAKY_AP_STATS_MODE(apple80211_leaky_ap_setting *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setPRIVATE_MAC(apple80211_private_mac_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setRESET_CHIP(apple80211_reset_command *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setCRASH(apple80211_crash_command *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setRANGING_ENABLE(apple80211_ranging_enable_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setTKO_PARAMS(apple80211_tko_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setTHERMAL_INDEX(apple80211_thermal_index_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setPOWER_BUDGET(apple80211_power_budget_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setOFFLOAD_TCPKA_ENABLE(apple80211_offload_tcpka_enable_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSUPPRESS_SCANS(apple80211_suppress_scans_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setHOST_AP_MODE_HIDDEN(apple80211_host_ap_mode_hidden_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setLQM_CONFIG(apple80211_lqm_config_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSOFTAP_PARAMS(apple80211_softap_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSOFTAP_TRIGGER_CSA(apple80211_softap_csa_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSOFTAP_WIFI_NETWORK_INFO_IE(apple80211_softap_wifi_network_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setBTCOEX_DISABLE_ULOFDMA(uint *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSCAN_CONTROL(apple80211_scan_control_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setUSB_HOST_NOTIFICATION(apple80211_usb_host_notification_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSET_MAC_ADDRESS(apple80211_set_mac_address *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setHP2P_CTRL(apple80211_hp2p_ctrl *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setABORT_SCAN(apple80211_abort_scan *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSET_PROPERTY(apple80211_set_property_unserialized_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setROAM_CACHE_UPDATE(apple80211_roam_cache_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setPM_MODE(apple80211_pm_mode *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSET_WIFI_ASSERTION_STATE(apple80211_wifi_assertion_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setREASSOCIATE_WITH_CORECAPTURE(apple80211_capture_debug_info_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setLINKDOWN_DEBOUNCE_STATUS(apple80211_linkdown_debounce_status *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSOFTAP_EXTENDED_CAPABILITIES_IE(apple80211_softap_extended_capabilities_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setREALTIME_QOS_MSCS(apple80211_state_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSENSING_ENABLE(apple80211_sensing_enable_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setSENSING_DISABLE(apple80211_sensing_disable_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setNANPHS_ASSOCIATION(apple80211_nan_link_association_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setNANPHS_TERMINATED(apple80211_nan_link_association_info *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn set6G_MODE(apple80211_6G_mode *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    IOReturn setWCL_LEAVE_NETWORK(apple80211_leave_network *) override;
++#else
++    virtual IOReturn setWCL_LEAVE_NETWORK(apple80211_leave_network *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn setWCL_REASSOC(apple80211_reassoc *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_SET_ROAM_LOCK(apple80211_set_roam_lock *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_ROAM_PROFILE_CONFIG(apple80211_roam_profile_config *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_ROAM_PROFILE_CONFIGV1(apple80211_roam_profile_configV1 *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_ROAM_USER_CACHE(apple80211_user_roam_cache *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_SET_MULTI_AP_ENV(apple80211_set_multi_ap_env *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    IOReturn setWCL_SCAN_ABORT(void *) override;
++#else
++    virtual IOReturn setWCL_SCAN_ABORT(void *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn setWCL_REAL_TIME_MODE(apple80211_wcl_real_time_mode *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_GARP_MODE(apple80211_wcl_garp_mode *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#if defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_15_2
++    IOReturn setWCL_JOIN_ABORT(void *) override;
++#else
++    virtual IOReturn setWCL_JOIN_ABORT(void *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn setWCL_TRIGGER_CC(triggerCC *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    IOReturn setWCL_SCAN_REQ(apple80211ScanRequest *) override;
++#else
++    virtual IOReturn setWCL_SCAN_REQ(apple80211ScanRequest *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn setWCL_ASSOCIATE(apple80211_assoc_candidates *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_PROTECT_IP(apple80211_wcl_protect_ip_mode *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_LINK_UP_DONE(void *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    IOReturn setWCL_SET_SCAN_HOME_AWAY_TIME(scanHomeAndAwayTime *) override;
++#else
++    virtual IOReturn setWCL_SET_SCAN_HOME_AWAY_TIME(scanHomeAndAwayTime *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn setWCL_VOLUNTARY_NETWORK_DISCONNECT(apple80211_wcl_voluntary_network_disconnect *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#ifdef AIRPORT_WCL
++    virtual IOReturn setWCL_LINK_STATE_UPDATE(apple80211_wcl_update_link_state *) override;
++#else
++    virtual IOReturn setWCL_LINK_STATE_UPDATE(apple80211_wcl_update_link_state *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++#endif
++    virtual IOReturn setSLOW_WIFI_RECOVERY(void *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setRSN_XE(apple80211_rsn_xe_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_ULOFDMA_STATE(apple80211_wcl_ulofdma_state *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_ACTION_FRAME(apple80211_wcl_action_frame *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_REAL_TIME_POLICY(apple80211_wcl_real_time_policy *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setGAS_ABORT(void *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setOS_FEATURE_FLAGS(apple80211_feature_flags *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setDHCP_RENEWAL_DATA(apple80211_dhcp_renewal_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setMOVING_NETWORK(apple80211_network_flags *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setBATTERY_POWERSAVE_CONFIG(apple80211_battery_ps_config *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setMIMO_CONFIG(apple80211_mimo_config *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_CONFIG_BG_MOTIONPROFILE(apple80211_bg_motion_profile *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_CONFIG_BG_NETWORK(apple80211_bg_network *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_CONFIG_BGSCAN(apple80211_bg_scan *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setWCL_CONFIG_BG_PARAMS(apple80211_bg_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setBLOCKED_BANDS(apple80211_blocked_bands *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+     
++#ifdef AIRPORT_WCL
++    bool initWCL();
++    void free() override;
++    void stopWCL();
++    void handleWCLEvent(int, void *);
++    void handleWCLLink(bool);
++    void completeWCLScan();
+ private:
++    static IOReturn wclCommand(OSObject *, void *, void *, void *, void *);
++    struct CountryUpdate;
++    static void wclCountryUpdateThread(void *, void *);
++    static IOReturn wclCountryUpdateGated(OSObject *, void *, void *, void *, void *);
++    static IOReturn stopWCLGated(OSObject *, void *, void *, void *, void *);
++    static IOReturn updateWCLLinkQualityGated(OSObject *, void *, void *, void *, void *);
++    void deferWCLCountryUpdate();
++    void updateWCLLinkQuality(bool = false);
++    static void wclJoinTimeout(OSObject *, IOTimerEventSource *);
++    IOReturn beginWCLScan(apple80211ScanRequest *);
++    void clearWCLPMKSA();
++    IOReturn installWCLKey(apple80211_key *);
++    IOReturn accessWCLRSN(apple80211_rsn_ie_data *, bool);
++    IOReturn beginWCLJoin(apple80211AssocCandidates *);
++    IOReturn startWCLJoin(AirportWCL::JoinRequest &);
++    void resumeWCLJoin();
++    IOReturn abortWCLJoin();
++    IOReturn leaveWCLNetwork();
++    void finishWCLScan(IOReturn);
++    bool recoverStaleWCLScan(struct ieee80211com *ic);
++    void finishWCLJoin(uint16_t, uint16_t, IOReturn);
++    void publishWCLBeacon(const ieee80211_node *, const uint8_t *, size_t);
++    IOTimerEventSource *joinTimer;
++    uint8_t joinBSSID[6];
++    bool scanPending = false;
++    bool scanCompleted = false;
++    bool scanSkipCompletion = false;
++    uint64_t scanStartTimeNs = 0;
++
++    // Per-scan WCL diagnostic counters.
++    uint32_t scanDiagBeaconEvents = 0;
++    uint32_t scanDiagPublished = 0;
++    uint32_t scanDiagDropNode = 0;
++    uint32_t scanDiagDropSSID = 0;
++    uint32_t scanDiagDropIE = 0;
++    uint32_t scanDiagDropChannel = 0;
++    uint32_t scanDiagDropChannelRange = 0;
++    uint32_t scanDiagDropAlloc = 0;
++    uint32_t scanDiagPostOK = 0;
++    uint32_t scanDiagPostFail = 0;
++    uint32_t scanDiagSequence = 0;
++    uint32_t scanDiagPayloadSamples = 0;
++    bool wclBssValid = false;
++    bool wclLinkIndicated = false;
++    uint8_t wclBssInfo[sizeof(AirportWCL::BeaconMetadata) + 0x800];
++    uint8_t wclBeaconInfo[0x808] = {};
++    uint32_t wclAssociatedBeacons = 0;
++    uint32_t wclLqmBeacons = 0;
++    uint32_t wclLqmReportedBeacons = 0;
++    int wclReportedLinkQuality = -2;
++    ifnet_t wclLinkQualityInterface = nullptr;
++    bool joinPending = false;
++    bool joinDeferred = false;
++    AirportWCL::JoinRequest deferredJoin = {};
++    bool assocNotified = false;
++    bool firstBeaconNotified = false;
++    bool portAuthorized = false;
++    uint8_t wclPermanentMAC[6] = {};
++    bool wclStopping = false;
++#endif
++
++private:
+     AirportItlwm *instance;
+     ItlHalService *fHalService;
+     
+     //IO80211
+-    struct ieee80211_node *fNextNodeToSend;
++    struct ieee80211_node *fNextNodeToSend = nullptr;
+     IOTimerEventSource *scanSource;
+-    bool fScanResultWrapping;
++    bool fScanResultWrapping = false;
+     
+     u_int32_t current_authtype_lower;
+     u_int32_t current_authtype_upper;
+--- a/AirportItlwm/AirportItlwmSkywalkInterface.cpp
++++ b/AirportItlwm/AirportItlwmSkywalkInterface.cpp
+@@ -14,6 +14,10 @@
+ #include <net80211/ieee80211_ioctl.h>
+ #include <net80211/ieee80211_priv.h>
+ 
++#ifdef AIRPORT_WCL
++extern IOCommandGate *_fCommandGate;
++#endif
++
+ #define super IO80211InfraProtocol
+ OSDefineMetaClassAndStructors(AirportItlwmSkywalkInterface, IO80211InfraProtocol);
+ 
+@@ -121,6 +125,7 @@
+         ic->ic_flags &= ~IEEE80211_F_DESBSSID;
+     }
+ 
++#ifndef AIRPORT_WCL
+     // AUTHTYPE_WPA3_SAE AUTHTYPE_WPA3_FT_SAE
+     // we don't really support WPA3, but we have announced we support WPA3 in card capability function. so we fake it as WPA2 to support some WPA2/WPA3 mix wifi connection.
+     if (authtype_upper == APPLE80211_AUTHTYPE_WPA3_SAE || authtype_upper == APPLE80211_AUTHTYPE_WPA3_FT_SAE) {
+@@ -133,6 +138,7 @@
+         authtype_upper |= APPLE80211_AUTHTYPE_WPA2;// hack
+     }
+     
++#endif
+     if (authtype_upper & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA_PSK | APPLE80211_AUTHTYPE_WPA2 | APPLE80211_AUTHTYPE_WPA2_PSK | APPLE80211_AUTHTYPE_SHA256_PSK | APPLE80211_AUTHTYPE_SHA256_8021X)) {
+         XYLog("%s %d\n", __FUNCTION__, __LINE__);
+         wpa.i_protos = IEEE80211_WPA_PROTO_WPA1 | IEEE80211_WPA_PROTO_WPA2;
+@@ -277,6 +283,16 @@
+         return false;
+     this->fHalService = instance->fHalService;
+     this->scanSource = instance->scanSource;
++#ifdef AIRPORT_WCL
++    IOEthernetAddress address;
++    if (instance->getHardwareAddress(&address) != kIOReturnSuccess)
++        return false;
++    memcpy(wclPermanentMAC, &address, sizeof(wclPermanentMAC));
++    if (!IO80211SkywalkInterface::init(provider, reinterpret_cast<ether_addr *>(&address)))
++        return false;
++    if (!initWCL())
++        return false;
++#endif
+     return ret;
+ }
+ 
+@@ -295,8 +311,13 @@
+     if (ic->ic_state == IEEE80211_S_RUN) {
+         memset(sd, 0, sizeof(*sd));
+         sd->version = APPLE80211_VERSION;
++#ifdef AIRPORT_WCL
++        sd->ssid_len = MIN(ic->ic_bss->ni_esslen, sizeof(sd->ssid_bytes));
++        memcpy(sd->ssid_bytes, ic->ic_bss->ni_essid, sd->ssid_len);
++#else
+         memcpy(sd->ssid_bytes, ic->ic_des_essid, strlen((const char*)ic->ic_des_essid));
+         sd->ssid_len = (uint32_t)strlen((const char*)ic->ic_des_essid);
++#endif
+         return kIOReturnSuccess;
+     }
+     return 6;
+@@ -322,6 +343,10 @@
+ IOReturn AirportItlwmSkywalkInterface::
+ setCIPHER_KEY(struct apple80211_key *key)
+ {
++#ifdef AIRPORT_WCL
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(8), key);
++#else
++
+     XYLog("%s\n", __FUNCTION__);
+     const char* keydump = hexdump(key->key, key->key_len);
+     const char* rscdump = hexdump(key->key_rsc, key->key_rsc_len);
+@@ -381,6 +406,7 @@
+     }
+     //fInterface->postMessage(APPLE80211_M_CIPHER_KEY_CHANGED);
+     return kIOReturnSuccess;
++#endif
+ }
+ 
+ IOReturn AirportItlwmSkywalkInterface::
+@@ -420,7 +446,8 @@
+             pd->active_phy_mode = APPLE80211_MODE_11AC;
+             break;
+         case IEEE80211_MODE_11AX:
+-            pd->active_phy_mode = APPLE80211_MODE_11AX;
++            pd->active_phy_mode = ic->ic_state == IEEE80211_S_RUN && ic->ic_bss &&
++                (ic->ic_bss->ni_flags & IEEE80211_NODE_HE) ? APPLE80211_MODE_11AX : APPLE80211_MODE_AUTO;
+             break;
+             
+         default:
+@@ -474,7 +501,7 @@
+ getVHT_MCS_INDEX_SET(struct apple80211_vht_mcs_index_set_data *data)
+ {
+     struct ieee80211com *ic = fHalService->get80211Controller();
+-    if (ic->ic_bss == NULL || ic->ic_curmode < IEEE80211_MODE_11AC) {
++    if (ic->ic_bss == NULL || ic->ic_curmode != IEEE80211_MODE_11AC) {
+         return kIOReturnError;
+     }
+     memset(data, 0, sizeof(struct apple80211_vht_mcs_index_set_data));
+@@ -487,7 +514,7 @@
+ getMCS_VHT(struct apple80211_mcs_vht_data *data)
+ {
+     struct ieee80211com *ic = fHalService->get80211Controller();
+-    if (ic->ic_bss == NULL || ic->ic_curmode < IEEE80211_MODE_11AC) {
++    if (ic->ic_bss == NULL || ic->ic_curmode != IEEE80211_MODE_11AC) {
+         return kIOReturnError;
+     }
+     memset(data, 0, sizeof(struct apple80211_mcs_vht_data));
+@@ -524,7 +551,11 @@
+         ad->num_rates = ic->ic_bss->ni_rates.rs_nrates;
+         size_t size = min(ic->ic_bss->ni_rates.rs_nrates, ARRAY_SIZE(ad->rates));
+         for (int i=0; i < size; i++) {
++#ifdef AIRPORT_WCL
++            struct apple80211_rate &apple_rate = ad->rates[i];
++#else
+             struct apple80211_rate apple_rate = ad->rates[i];
++#endif
+             apple_rate.version = APPLE80211_VERSION;
+             apple_rate.rate = ic->ic_bss->ni_rates.rs_rates[i];
+             apple_rate.flags = 0;
+@@ -570,7 +601,9 @@
+         rd->version = APPLE80211_VERSION;
+         rd->num_radios = 1;
+         sgi = ieee80211_node_supports_sgi(ic->ic_bss);
+-        if (ic->ic_curmode == IEEE80211_MODE_11AC) {
++        if (ic->ic_bss->ni_flags & IEEE80211_NODE_HE) {
++            rd->rate[0] = ic->ic_bss->ni_he_txrate_kbps / 1000;
++        } else if (ic->ic_curmode == IEEE80211_MODE_11AC) {
+             if (sgi)
+                 index += 1;
+             nss = fHalService->getDriverInfo()->getTxNSS();
+@@ -642,7 +675,9 @@
+ IOReturn AirportItlwmSkywalkInterface::
+ getRSN_IE(struct apple80211_rsn_ie_data *data)
+ {
+-#ifdef USE_APPLE_SUPPLICANT
++#ifdef AIRPORT_WCL
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(10), data);
++#elif defined(USE_APPLE_SUPPLICANT)
+     struct ieee80211com *ic = fHalService->get80211Controller();
+     if (ic->ic_bss == NULL || ic->ic_bss->ni_rsnie == NULL) {
+         return kIOReturnError;
+@@ -665,7 +700,9 @@
+ IOReturn AirportItlwmSkywalkInterface::
+ setRSN_IE(struct apple80211_rsn_ie_data *data)
+ {
+-#ifdef USE_APPLE_SUPPLICANT
++#ifdef AIRPORT_WCL
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(9), data);
++#elif defined(USE_APPLE_SUPPLICANT)
+     struct ieee80211com *ic = fHalService->get80211Controller();
+     if (!data)
+         return kIOReturnError;
+@@ -906,6 +943,7 @@
+ setSCAN_REQ(struct apple80211_scan_data *sd)
+ {
+     struct ieee80211com *ic = fHalService->get80211Controller();
++    XYLog("%s diag: request type=%u state=%d nodes=%u wrapping=%d cursor=%p\n", __FUNCTION__, sd->scan_type, ic->ic_state, (unsigned int)ic->ic_nnodes, fScanResultWrapping, fNextNodeToSend);
+ #if 0
+     XYLog("%s Type: %u BSS Type: %u PHY Mode: %u Dwell time: %u Rest time: %u Num channels: %u SSID: %s BSSID: %s\n",
+           __FUNCTION__,
+@@ -918,10 +956,20 @@
+           sd->ssid,
+           ether_sprintf(sd->bssid.octet));
+ #endif
+-    if (fScanResultWrapping)
+-        return 22;
+-    if (ic->ic_state <= IEEE80211_S_INIT)
++#ifdef AIRPORT_WCL
++    if (scanPending && !recoverStaleWCLScan(ic)) {
++        XYLog("%s diag: REJECT wcl scanPending=1\n", __FUNCTION__);
++        return kIOReturnBusy;
++    }
++#endif
++    if (fScanResultWrapping) {
++        XYLog("%s diag: REJECT wrapping=1\n", __FUNCTION__);
+         return 22;
++    }
++    if (ic->ic_state <= IEEE80211_S_INIT) {
++        XYLog("%s diag: REJECT state=%d\n", __FUNCTION__, ic->ic_state);
++        return 22;
++    }
+     if (sd->scan_type == APPLE80211_SCAN_TYPE_FAST || sd->scan_type == APPLE80211_SCAN_TYPE_PASSIVE) {
+         if (scanSource) {
+             scanSource->setTimeoutMS(100);
+@@ -950,9 +998,9 @@
+         result->asr_ie_len = 0;
+     }
+     result->asr_beacon_int = fNextNodeToSend->ni_intval;
+-    for (int i = 0; i < result->asr_nrates; i++ )
++    result->asr_nrates = MIN(fNextNodeToSend->ni_rates.rs_nrates, APPLE80211_MAX_RATES);
++    for (int i = 0; i < result->asr_nrates; i++)
+         result->asr_rates[i] = fNextNodeToSend->ni_rates.rs_rates[i];
+-    result->asr_nrates = fNextNodeToSend->ni_rates.rs_nrates;
+     result->asr_age = (uint32_t)(airport_up_time() - fNextNodeToSend->ni_age_ts);
+     result->asr_cap = fNextNodeToSend->ni_capinfo;
+     result->asr_channel.version = APPLE80211_VERSION;
+@@ -988,6 +1036,7 @@
+ IOReturn AirportItlwmSkywalkInterface::
+ getSCAN_RESULT(struct apple80211_scan_result *sr)
+ {
++    XYLog("%s diag: enter nodes=%u wrapping=%d cursor=%p\n", __FUNCTION__, (unsigned int)fHalService->get80211Controller()->ic_nnodes, fScanResultWrapping, fNextNodeToSend);
+     if (fNextNodeToSend == NULL) {
+         if (fScanResultWrapping) {
+             fScanResultWrapping = false;
+@@ -1001,10 +1050,49 @@
+     }
+ //    XYLog("%s ni_bssid=%s ni_essid=%s channel=%d flags=%d asr_cap=%d asr_nrates=%d asr_ssid_len=%d asr_ie_len=%d asr_rssi=%d\n", __FUNCTION__, ether_sprintf(fNextNodeToSend->ni_bssid), fNextNodeToSend->ni_essid, ieee80211_chan2ieee(ic, fNextNodeToSend->ni_chan), ieeeChanFlag2apple(fNextNodeToSend->ni_chan->ic_flags, -1), fNextNodeToSend->ni_capinfo, fNextNodeToSend->ni_rates.rs_nrates, fNextNodeToSend->ni_esslen, fNextNodeToSend->ni_rsnie_tlv == NULL ? 0 : fNextNodeToSend->ni_rsnie_tlv_len, fNextNodeToSend->ni_rssi);
+     convertNodeToScanResult(fHalService, fNextNodeToSend, sr);
++    XYLog("%s diag: AP ssid=%.*s bssid=%s rssi=%d channel=%u rates=%u\n",
++          __FUNCTION__, (int)fNextNodeToSend->ni_esslen,
++          fNextNodeToSend->ni_essid,
++          ether_sprintf(fNextNodeToSend->ni_bssid),
++          fNextNodeToSend->ni_rssi,
++          sr->asr_channel.channel, sr->asr_nrates);
+     
+-    fNextNodeToSend = RB_NEXT(ieee80211_tree, &HalService->get80211Controller()->ic_tree, fNextNodeToSend);
+-    if (fNextNodeToSend == NULL)
++    fNextNodeToSend = RB_NEXT(ieee80211_tree, &fHalService->get80211Controller()->ic_tree, fNextNodeToSend);
++    if (fNextNodeToSend == NULL) {
+         fScanResultWrapping = true;
++        XYLog("%s diag: last AP delivered; wrapping=1\n", __FUNCTION__);
++    }
+ 
+     return kIOReturnSuccess;
+ }
++
++#ifdef AIRPORT_WCL
++IOReturn AirportItlwmSkywalkInterface::getHW_ADDR(apple80211_hw_mac_address *data)
++{
++    if (!data) return kIOReturnBadArgument;
++    AirportWCL::HardwareAddress value;
++    if (!AirportWCL::copyHardwareAddress(wclPermanentMAC, value)) return kIOReturnNotReady;
++    memcpy(data, &value, sizeof(value));
++    return kIOReturnSuccess;
++}
++
++#if __IO80211_TARGET == __MAC_15_2
++IOReturn AirportItlwmSkywalkInterface::setMacAddress(ether_addr &address)
++{
++    return instance->setHardwareAddress(&address, IEEE80211_ADDR_LEN);
++}
++#else
++IOReturn AirportItlwmSkywalkInterface::setMacAddress(mloAddrArray &addresses)
++{
++    return instance->setHardwareAddress(&addresses, IEEE80211_ADDR_LEN);
++}
++#endif
++
++#endif
++
++#ifndef AIRPORT_WCL
++IOReturn AirportItlwmSkywalkInterface::getHW_ADDR(apple80211_hw_mac_address *)
++{
++    return kIOReturnUnsupported;
++}
++#endif
+--- /dev/null
++++ b/AirportItlwm/WCL/WCL.cpp
+@@ -0,0 +1,1475 @@
++//
++//  WCL.cpp
++//  AirportItlwm
++//
++//  Created by laobamac on 2026/10/1.
++//  Copyright © 2026 laobamac. All rights reserved.
++//
++
++#ifdef AIRPORT_WCL
++#include "../AirportItlwmV2.hpp"
++#include "../AirportItlwmSkywalkInterface.hpp"
++#include <kern/thread_call.h>
++#include <kern/clock.h>
++#include <net80211/ieee80211_node.h>
++#include <net80211/ieee80211_ioctl.h>
++#include <net80211/ieee80211_priv.h>
++
++
++extern IOCommandGate *_fCommandGate;
++
++// WCL diagnostic helpers: no heap allocation.
++static uint32_t wclDiagHash(const uint8_t *data, size_t length)
++{
++    uint32_t hash = 2166136261u;
++    if (!data)
++        return 0;
++    for (size_t i = 0; i < length; ++i) {
++        hash ^= data[i];
++        hash *= 16777619u;
++    }
++    return hash;
++}
++
++static void wclDiagHex(const uint8_t *data, size_t length,
++                       char *output, size_t outputSize)
++{
++    static const char digits[] = "0123456789abcdef";
++    if (!output || !outputSize)
++        return;
++    size_t count = 0;
++    while (count < length && count < (outputSize - 1) / 3) {
++        output[count * 3] = digits[data[count] >> 4];
++        output[count * 3 + 1] = digits[data[count] & 0x0f];
++        output[count * 3 + 2] = ' ';
++        ++count;
++    }
++    size_t end = count ? count * 3 - 1 : 0;
++    output[end] = '\0';
++}
++
++static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, ieLength) == 0,
++              "WCL ieLength offset");
++static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, channelSpec) == 4,
++              "WCL channelSpec offset");
++static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, ssid) == 6,
++              "WCL SSID offset");
++static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, bssid) == 41,
++              "WCL BSSID offset");
++static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, rssi) == 48,
++              "WCL RSSI offset");
++#if !defined(__IO80211_TARGET) || __IO80211_TARGET != __MAC_15_2
++static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, flags) == 64,
++              "WCL flags offset");
++static_assert(sizeof(AirportWCL::BeaconMetadata) == 68,
++              "WCL metadata size");
++#else
++static_assert(__builtin_offsetof(AirportWCL::BeaconMetadata, flags) == 60,
++              "WCL flags offset");
++static_assert(sizeof(AirportWCL::BeaconMetadata) == 64,
++              "WCL metadata size");
++#endif
++
++
++struct AirportItlwmSkywalkInterface::CountryUpdate {
++    AirportItlwmSkywalkInterface *interface;
++    AirportItlwm *controller;
++    IOCommandGate *gate;
++    IO80211WorkQueue *queue;
++    thread_call_t call;
++};
++
++void AirportItlwmSkywalkInterface::deferWCLCountryUpdate()
++{
++    auto queue = instance->getWorkQueue();
++    if (wclStopping || !_fCommandGate || !queue)
++        return;
++    auto update = static_cast<CountryUpdate *>(IOMalloc(sizeof(CountryUpdate)));
++    if (!update)
++        return;
++    update->call = thread_call_allocate(wclCountryUpdateThread, update);
++    if (!update->call) {
++        IOFree(update, sizeof(*update));
++        return;
++    }
++    update->interface = this;
++    update->controller = instance;
++    update->gate = _fCommandGate;
++    update->queue = queue;
++    retain();
++    instance->retain();
++    update->gate->retain();
++    queue->retain();
++    thread_call_enter(update->call);
++}
++
++void AirportItlwmSkywalkInterface::wclCountryUpdateThread(void *arg, void *)
++{
++    auto update = static_cast<CountryUpdate *>(arg);
++    // Native country notifications synchronously query WCL. Holding the gate
++    // is necessary, but executing on the driver's workloop thread is forbidden.
++    update->gate->runAction(wclCountryUpdateGated, update);
++    thread_call_free(update->call);
++    update->interface->release();
++    update->controller->release();
++    update->gate->release();
++    update->queue->release();
++    IOFree(update, sizeof(*update));
++}
++
++IOReturn AirportItlwmSkywalkInterface::wclCountryUpdateGated(
++    OSObject *, void *arg, void *, void *, void *)
++{
++    auto update = static_cast<CountryUpdate *>(arg);
++    if (update->interface->wclStopping)
++        return kIOReturnNotReady;
++    if (!update->queue->inGate() || update->queue->onThread())
++        return kIOReturnNotPermitted;
++    update->interface->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, nullptr, 0, false);
++    return kIOReturnSuccess;
++}
++
++bool AirportItlwmSkywalkInterface::initWCL()
++{
++    joinTimer = IOTimerEventSource::timerEventSource(this, wclJoinTimeout);
++    if (!joinTimer)
++        return false;
++    return instance->getWorkQueue()->addEventSource(joinTimer) == kIOReturnSuccess;
++}
++
++void AirportItlwmSkywalkInterface::stopWCL()
++{
++    // Pending country tasks must observe shutdown under the same gate.
++    if (_fCommandGate)
++        _fCommandGate->runAction(stopWCLGated, this);
++    wclStopping = true;
++    if (joinTimer) {
++        joinTimer->cancelTimeout();
++        if (joinTimer->getWorkLoop())
++            joinTimer->getWorkLoop()->removeEventSource(joinTimer);
++        OSSafeReleaseNULL(joinTimer);
++    }
++    if (scanSource)
++        scanSource->cancelTimeout();
++    scanPending = joinPending = false;
++    scanCompleted = false;
++    scanSkipCompletion = false;
++    scanStartTimeNs = 0;
++    joinDeferred = false;
++    explicit_bzero(&deferredJoin, sizeof(deferredJoin));
++    if (fHalService) {
++        ieee80211com *ic = fHalService->get80211Controller();
++        ic->ic_flags &= ~IEEE80211_F_BGSCAN;
++        ic->ic_wcl_join_requested = false;
++        ic->ic_wcl_scan_requested = false;
++        explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
++    }
++}
++
++IOReturn AirportItlwmSkywalkInterface::stopWCLGated(
++    OSObject *, void *arg, void *, void *, void *)
++{
++    auto self = static_cast<AirportItlwmSkywalkInterface *>(arg);
++    if (self->scanPending)
++        self->finishWCLScan(kIOReturnAborted);
++    self->portAuthorized = false;
++    self->updateWCLLinkQuality(true);
++    self->wclStopping = true;
++    return kIOReturnSuccess;
++}
++
++void AirportItlwmSkywalkInterface::updateWCLLinkQuality(bool force)
++{
++    if (_fCommandGate)
++        _fCommandGate->runAction(updateWCLLinkQualityGated, this,
++                                reinterpret_cast<void *>(uintptr_t(force)));
++}
++
++IOReturn AirportItlwmSkywalkInterface::updateWCLLinkQualityGated(
++    OSObject *, void *arg0, void *arg1, void *, void *)
++{
++    auto self = static_cast<AirportItlwmSkywalkInterface *>(arg0);
++    if (self->wclStopping || !self->fHalService)
++        return kIOReturnNotReady;
++    auto queue = self->instance->getWorkQueue();
++    if (!queue || !queue->inGate())
++        return kIOReturnNotPermitted;
++    auto interface = self->mExpansionData ? self->getBSDInterface() : nullptr;
++    if (!interface) {
++        self->wclLinkQualityInterface = nullptr;
++        self->wclReportedLinkQuality = -2;
++        return kIOReturnNotReady;
++    }
++    auto ic = self->fHalService->get80211Controller();
++    int quality = -2;
++    if (self->portAuthorized && self->linkState() == kIO80211NetworkLinkUp &&
++        (ifnet_flags(interface) & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING) &&
++        ic && ic->ic_state == IEEE80211_S_RUN && ic->ic_bss &&
++        IEEE80211_ADDR_EQ(ic->ic_bss->ni_bssid, self->joinBSSID)) {
++        int rssi = IWM_MIN_DBM + ic->ic_bss->ni_rssi;
++        quality = rssi >= -70 ? 100 : (rssi >= -85 ? 50 : 20);
++    }
++    if (arg1 || quality != self->wclReportedLinkQuality ||
++        interface != self->wclLinkQualityInterface) {
++        self->setLQM(static_cast<unsigned long long>(static_cast<long long>(quality)));
++        self->wclReportedLinkQuality = quality;
++        self->wclLinkQualityInterface = interface;
++    }
++    return kIOReturnSuccess;
++}
++
++void AirportItlwmSkywalkInterface::free()
++{
++    if (joinTimer)
++        stopWCL();
++    IO80211InfraProtocol::free();
++}
++
++IOReturn AirportItlwmSkywalkInterface::wclCommand(OSObject *, void *a0, void *a1, void *a2, void *)
++{
++    auto self = static_cast<AirportItlwmSkywalkInterface *>(a0);
++    if (self->wclStopping)
++        return kIOReturnNotReady;
++    switch (uintptr_t(a1)) {
++        case 13: return self->copyWCLChannels(a2);
++        case 14: return self->copyWCLTrafficCounters(a2);
++        case 15:
++            return self->fHalService->setScanHomeAwayTime(
++                AirportWCL::read32(static_cast<const uint8_t *>(a2)));
++        case 12:
++            self->handleWCLEvent(int(uintptr_t(a2)), nullptr);
++            return kIOReturnSuccess;
++        case 11: self->clearWCLPMKSA(); return kIOReturnSuccess;
++        case 8: return self->installWCLKey(static_cast<apple80211_key *>(a2));
++        case 9: return self->accessWCLRSN(static_cast<apple80211_rsn_ie_data *>(a2), true);
++        case 10: return self->accessWCLRSN(static_cast<apple80211_rsn_ie_data *>(a2), false);
++        case 0: return self->beginWCLScan(static_cast<apple80211ScanRequest *>(a2));
++        case 1: return self->beginWCLJoin(static_cast<apple80211AssocCandidates *>(a2));
++        case 2: return self->abortWCLJoin();
++        case 3: return self->leaveWCLNetwork();
++        case 6: return self->copyWCLExtendedBss(a2);
++        case 7:
++            if (!a2 || !self->wclBssValid || !self->wclAssociatedBeacons)
++                return kIOReturnNotReady;
++            memcpy(a2, self->wclBeaconInfo, sizeof(self->wclBeaconInfo));
++            return kIOReturnSuccess;
++        case 5:
++            if (!a2 || !self->wclBssValid)
++                return kIOReturnNotReady;
++            memcpy(a2, self->wclBssInfo, sizeof(self->wclBssInfo));
++            return kIOReturnSuccess;
++        case 4:
++            if (self->fHalService && self->fHalService->getDriverController())
++                self->fHalService->getDriverController()->abortScan();
++            if (self->fHalService && self->fHalService->get80211Controller()) {
++                self->fHalService->get80211Controller()->ic_flags &= ~IEEE80211_F_BGSCAN;
++                self->fHalService->get80211Controller()->ic_wcl_scan_requested = false;
++            }
++            self->scanStartTimeNs = 0;
++            self->finishWCLScan(kIOReturnAborted);
++            return kIOReturnSuccess;
++    }
++    return kIOReturnUnsupported;
++}
++
++IOReturn AirportItlwmSkywalkInterface::setWCL_SCAN_REQ(apple80211ScanRequest *request)
++{
++    return _fCommandGate->runAction(wclCommand, this, nullptr, request);
++}
++
++IOReturn AirportItlwmSkywalkInterface::setWCL_SCAN_ABORT(void *)
++{
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(4));
++}
++
++IOReturn AirportItlwmSkywalkInterface::setWCL_ASSOCIATE(apple80211AssocCandidates *request)
++{
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(1), request);
++}
++
++#if __IO80211_TARGET == __MAC_15_2
++IOReturn AirportItlwmSkywalkInterface::setWCL_JOIN_ABORT(void *)
++#else
++IOReturn AirportItlwmSkywalkInterface::setWCL_JOIN_ABORT(apple80211_wcl_abort_join *)
++#endif
++{
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(2));
++}
++
++IOReturn AirportItlwmSkywalkInterface::setWCL_LEAVE_NETWORK(apple80211_leave_network *)
++{
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(3));
++}
++
++static uint64_t wclMonotonicTimeNs()
++{
++    uint64_t now = 0, ns = 0;
++    clock_get_uptime(&now);
++    absolutetime_to_nanoseconds(now, &ns);
++    return ns;
++}
++
++static constexpr uint64_t kWCLScanStaleTimeoutNs = 10ULL * NSEC_PER_SEC;
++
++bool AirportItlwmSkywalkInterface::recoverStaleWCLScan(struct ieee80211com *ic)
++{
++    if (!ic)
++        return false;
++    const bool bgscan = (ic->ic_flags & IEEE80211_F_BGSCAN) != 0;
++    if (!scanPending && !bgscan)
++        return false;
++
++    const uint64_t nowNs = wclMonotonicTimeNs();
++    if (scanStartTimeNs == 0) {
++        // Externally started bgscan (or missing timestamp): start tracking its age now,
++        // unless firmware is not even scanning (orphaned IEEE80211_F_BGSCAN).
++        if (!scanPending && bgscan && fHalService &&
++            fHalService->getDriverController() &&
++            !fHalService->getDriverController()->isScanning()) {
++            XYLog("[WCL-SELFHEAL] clearing orphaned IEEE80211_F_BGSCAN state=%d\n",
++                  int(ic->ic_state));
++            ic->ic_flags &= ~IEEE80211_F_BGSCAN;
++            ic->ic_wcl_scan_requested = false;
++            return true;
++        }
++        scanStartTimeNs = nowNs;
++        return false;
++    }
++
++    if (nowNs <= scanStartTimeNs || (nowNs - scanStartTimeNs) < kWCLScanStaleTimeoutNs)
++        return false;
++
++    const uint64_t elapsedMs = (nowNs - scanStartTimeNs) / NSEC_PER_MSEC;
++    XYLog("[WCL-SELFHEAL] stale scan detected elapsed=%llums pending=%d bgscan=%d state=%d; forcing abort and reset\n",
++          static_cast<unsigned long long>(elapsedMs),
++          scanPending ? 1 : 0, bgscan ? 1 : 0, int(ic->ic_state));
++
++    if (fHalService && fHalService->getDriverController())
++        fHalService->getDriverController()->abortScan();
++    ic->ic_flags &= ~IEEE80211_F_BGSCAN;
++    ic->ic_wcl_scan_requested = false;
++    scanPending = false;
++    scanCompleted = false;
++    scanSkipCompletion = false;
++    scanStartTimeNs = 0;
++    if (scanSource)
++        scanSource->cancelTimeout();
++    return true;
++}
++
++IOReturn AirportItlwmSkywalkInterface::beginWCLScan(apple80211ScanRequest *request)
++{
++    AirportWCL::ScanRequest scan;
++    if (!AirportWCL::decodeScan(request, 0x1550, scan)) {
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++        XYLog("%s scan diag reject: reason=decodeScan status=%d\n",
++              __FUNCTION__, int(kIOReturnBadArgument));
++#endif
++        return kIOReturnBadArgument;
++    }
++    ieee80211com *ic = fHalService->get80211Controller();
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    XYLog("WCL scan state: ic_state=%d isScanning=%d BGSCAN=%d scan.type=%d scan.ssidLength=%d\n", ic->ic_state, fHalService->getDriverController()->isScanning(), (ic->ic_flags & IEEE80211_F_BGSCAN) != 0, scan.type, scan.ssidLength);
++#endif
++    if (!(ic->ic_if.if_flags & IFF_RUNNING)) {
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++        XYLog("%s scan diag reject: reason=interface_not_running flags=0x%x status=%d\n",
++              __FUNCTION__, unsigned(ic->ic_if.if_flags), int(kIOReturnNotReady));
++#endif
++        return kIOReturnNotReady;
++    }
++    if (scanPending || (ic->ic_flags & IEEE80211_F_BGSCAN))
++        recoverStaleWCLScan(ic);
++    if (scanPending || joinPending || (ic->ic_flags & IEEE80211_F_BGSCAN)) {
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++        XYLog("%s scan diag reject: reason=busy pending=%d join=%d bgscan=%d state=%d status=%d\n",
++              __FUNCTION__, scanPending ? 1 : 0, joinPending ? 1 : 0,
++              (ic->ic_flags & IEEE80211_F_BGSCAN) ? 1 : 0,
++              int(ic->ic_state), int(kIOReturnBusy));
++#endif
++        return kIOReturnBusy;
++    }
++    if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) {
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++        XYLog("%s scan diag reject: reason=auth_or_assoc state=%d status=%d\n",
++              __FUNCTION__, int(ic->ic_state), int(kIOReturnBusy));
++#endif
++        return kIOReturnBusy;
++    }
++    if (scan.channelCount) {
++        bool usable = false;
++        for (unsigned channel = 1; channel <= IEEE80211_CHAN_MAX; ++channel)
++            if (ic->ic_channels[channel].ic_flags &&
++                AirportWCL::scanChannelSelected(scan.channels, true, channel))
++                usable = true;
++        if (!usable) {
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++            XYLog("%s scan diag reject: reason=no_usable_channel requested=%u status=%d\n",
++                  __FUNCTION__, unsigned(scan.channelCount),
++                  int(kIOReturnUnsupported));
++#endif
++            return kIOReturnUnsupported;
++        }
++    }
++    scanPending = true;
++    scanCompleted = false;
++    scanStartTimeNs = wclMonotonicTimeNs();
++
++    scanDiagBeaconEvents = 0;
++    scanDiagPublished = 0;
++    scanDiagDropNode = 0;
++    scanDiagDropSSID = 0;
++    scanDiagDropIE = 0;
++    scanDiagDropChannel = 0;
++    scanDiagDropChannelRange = 0;
++    scanDiagDropAlloc = 0;
++    scanDiagPostOK = 0;
++    scanDiagPostFail = 0;
++    ++scanDiagSequence;
++    scanDiagPayloadSamples = 0;
++
++    ++ic->ic_wcl_scan_diag_sequence;
++    ic->ic_wcl_diag_rx_mpdu = 0;
++    ic->ic_wcl_diag_rx_frame = 0;
++    ic->ic_wcl_diag_mgmt = 0;
++    ic->ic_wcl_diag_mgmt_candidate = 0;
++    ic->ic_wcl_diag_mgmt_other = 0;
++    ic->ic_wcl_diag_recv_mgmt = 0;
++    ic->ic_wcl_diag_probe_resp = 0;
++
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    auto logScanRXSummary = [this, ic](const char *reason, IOReturn status) {
++        XYLog("%s scan RX summary: seq=%u status=%d reason=%s "
++              "mpdu=%llu frame=%llu mgmt=%llu candidate=%llu other=%llu "
++              "recvMgmt=%llu probeResp=%llu\n",
++              "beginWCLScan", unsigned(scanDiagSequence), int(status), reason,
++              static_cast<unsigned long long>(ic->ic_wcl_diag_rx_mpdu),
++              static_cast<unsigned long long>(ic->ic_wcl_diag_rx_frame),
++              static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt),
++              static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt_candidate),
++              static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt_other),
++              static_cast<unsigned long long>(ic->ic_wcl_diag_recv_mgmt),
++              static_cast<unsigned long long>(ic->ic_wcl_diag_probe_resp));
++    };
++
++    XYLog("%s scan diag begin: seq=%u type=%u ssidLen=%u "
++          "channelCount=%u state=%d restricted=%d\n",
++          __FUNCTION__, unsigned(scanDiagSequence),
++          unsigned(scan.type), unsigned(scan.ssidLength),
++          unsigned(scan.channelCount), int(ic->ic_state),
++          scan.channelCount ? 1 : 0);
++#endif
++    if (ic->ic_state == IEEE80211_S_SCAN &&
++        fHalService->getDriverController()->isScanning()) {
++        int abortErr = fHalService->getDriverController()->abortScan();
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++        XYLog("%s scan diag abort_old: seq=%u err=%d\n",
++              __FUNCTION__, unsigned(scanDiagSequence), abortErr);
++#else
++        (void)abortErr;
++#endif
++        if (wclStopping || !scanPending) {
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++            XYLog("%s scan diag aborted_during_prep: seq=%u\n",
++                  __FUNCTION__, unsigned(scanDiagSequence));
++#endif
++            scanPending = false;
++            scanStartTimeNs = 0;
++            return kIOReturnAborted;
++        }
++    }
++    scanSkipCompletion = false;
++    ic->ic_wcl_scan_requested = true;
++    ic->ic_wcl_scan_active = scan.type != 2;
++    ic->ic_wcl_scan_ssid_length = scan.type == 2 ? 0 : scan.ssidLength;
++    memcpy(ic->ic_wcl_scan_ssid, scan.ssid, sizeof(scan.ssid));
++    ic->ic_wcl_scan_restricted = scan.channelCount != 0;
++    memcpy(ic->ic_wcl_scan_channels, scan.channels, sizeof(scan.channels));
++    scanSource->setTimeoutMS(8000);
++    scanSource->enable();
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    XYLog("%s scan diag start: seq=%u timeout_ms=8000 state=%d "
++          "type=%u ssidLen=%u channelCount=%u skipCompletion=%d\n",
++          __FUNCTION__, unsigned(scanDiagSequence), int(ic->ic_state),
++          unsigned(scan.type), unsigned(scan.ssidLength),
++          unsigned(scan.channelCount), scanSkipCompletion ? 1 : 0);
++#endif
++    if (ic->ic_state == IEEE80211_S_RUN) {
++        ieee80211_begin_cache_bgscan(&ic->ic_if);
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++        XYLog("%s scan diag bgscan: seq=%u flags=0x%x bgscan=%d state=%d\n",
++              __FUNCTION__, unsigned(scanDiagSequence),
++              unsigned(ic->ic_flags),
++              (ic->ic_flags & IEEE80211_F_BGSCAN) ? 1 : 0,
++              int(ic->ic_state));
++#endif
++        if (!(ic->ic_flags & IEEE80211_F_BGSCAN)) {
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++            XYLog("%s scan diag abort: reason=bgscan_not_started seq=%u state=%d\n",
++                  __FUNCTION__, unsigned(scanDiagSequence), int(ic->ic_state));
++#endif
++            scanPending = false;
++            scanStartTimeNs = 0;
++            ic->ic_wcl_scan_requested = false;
++            scanSource->cancelTimeout();
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++            logScanRXSummary("bgscan_not_started", kIOReturnBusy);
++#endif
++            return kIOReturnBusy;
++        }
++    } else {
++        int error = ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++        XYLog("%s scan diag newstate: seq=%u target=SCAN error=%d state_after=%d\n",
++              __FUNCTION__, unsigned(scanDiagSequence), error, int(ic->ic_state));
++#endif
++        if (error) {
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++            XYLog("%s scan diag abort: reason=newstate_failed seq=%u error=%d\n",
++                  __FUNCTION__, unsigned(scanDiagSequence), error);
++#endif
++            scanPending = false;
++            scanStartTimeNs = 0;
++            ic->ic_wcl_scan_requested = false;
++            scanSource->cancelTimeout();
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++            logScanRXSummary("newstate_failed", kIOReturnError);
++#endif
++            return kIOReturnError;
++        }
++    }
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    XYLog("%s scan diag accepted: seq=%u state=%d flags=0x%x pending=%d\n",
++          __FUNCTION__, unsigned(scanDiagSequence), int(ic->ic_state),
++          unsigned(ic->ic_flags), scanPending ? 1 : 0);
++#endif
++    return kIOReturnSuccess;
++}
++
++void AirportItlwmSkywalkInterface::finishWCLScan(IOReturn status)
++{
++    if (!scanPending) {
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++        XYLog("%s scan diag finish ignored: reason=not_pending seq=%u status=%d\n",
++              __FUNCTION__, unsigned(scanDiagSequence), int(status));
++#endif
++        return;
++    }
++
++    ieee80211com *ic = fHalService->get80211Controller();
++    bool completed = scanCompleted;
++
++    scanPending = false;
++    scanCompleted = false;
++    scanSkipCompletion = false;
++    scanStartTimeNs = 0;
++    scanSource->cancelTimeout();
++    ic->ic_wcl_scan_requested = false;
++    if (status == kIOReturnTimeout || status == kIOReturnAborted) {
++        if (fHalService && fHalService->getDriverController() &&
++            ((ic->ic_flags & IEEE80211_F_BGSCAN) ||
++             fHalService->getDriverController()->isScanning())) {
++            fHalService->getDriverController()->abortScan();
++        }
++        ic->ic_flags &= ~IEEE80211_F_BGSCAN;
++    }
++
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    XYLog("%s scan diag finish: seq=%u status=%d completed=%d state=%d nodes=%u\n",
++          __FUNCTION__, unsigned(scanDiagSequence), int(status),
++          completed ? 1 : 0, int(ic->ic_state), unsigned(ic->ic_nnodes));
++    XYLog("[WCL-DIAG] POST237 t=%llu seq=%u status=%d\n",
++          (unsigned long long)mach_absolute_time(),
++          unsigned(scanDiagSequence),
++          int(status));
++#endif
++    IOReturn postStatus = instance->postMessage(
++        this, AirportWCL::ScanDone, &status, sizeof(status), true);
++    if (postStatus != kIOReturnSuccess) {
++        XYLog("%s scan diag ScanDone post FAILED: seq=%u status=%d\n",
++              __FUNCTION__, unsigned(scanDiagSequence), int(postStatus));
++    }
++
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    XYLog("%s scan diag: seq=%u done=%d post=%d state=%d nodes=%u "
++          "events=%u published=%u drop[node=%u ssid=%u ie=%u "
++          "channel=%u range=%u alloc=%u] resultPost[ok=%u fail=%u]\n",
++          __FUNCTION__, unsigned(scanDiagSequence), int(status), int(postStatus), int(ic->ic_state),
++          unsigned(ic->ic_nnodes),
++          unsigned(scanDiagBeaconEvents), unsigned(scanDiagPublished),
++          unsigned(scanDiagDropNode), unsigned(scanDiagDropSSID),
++          unsigned(scanDiagDropIE), unsigned(scanDiagDropChannel),
++          unsigned(scanDiagDropChannelRange), unsigned(scanDiagDropAlloc),
++          unsigned(scanDiagPostOK), unsigned(scanDiagPostFail));
++
++    XYLog("%s scan diag: scanCompleted=%d\n",
++          __FUNCTION__, completed ? 1 : 0);
++
++    XYLog("%s scan RX summary: seq=%u mpdu=%llu frame=%llu "
++          "mgmt=%llu candidate=%llu other=%llu recvMgmt=%llu probeResp=%llu\n",
++          __FUNCTION__, unsigned(ic->ic_wcl_scan_diag_sequence),
++          static_cast<unsigned long long>(ic->ic_wcl_diag_rx_mpdu),
++          static_cast<unsigned long long>(ic->ic_wcl_diag_rx_frame),
++          static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt),
++          static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt_candidate),
++          static_cast<unsigned long long>(ic->ic_wcl_diag_mgmt_other),
++          static_cast<unsigned long long>(ic->ic_wcl_diag_recv_mgmt),
++          static_cast<unsigned long long>(ic->ic_wcl_diag_probe_resp));
++#else
++    (void)completed;
++#endif
++}
++
++void AirportItlwmSkywalkInterface::completeWCLScan()
++{
++    if (!wclStopping)
++        finishWCLScan(scanCompleted ? kIOReturnSuccess : kIOReturnTimeout);
++}
++
++void AirportItlwmSkywalkInterface::publishWCLBeacon(
++    const ieee80211_node *node, const uint8_t *ies, size_t length)
++{
++    const bool countScan = scanPending;
++
++    if (!node) {
++        if (countScan) ++scanDiagDropNode;
++        return;
++    }
++    if (node->ni_esslen > 32) {
++        if (countScan) ++scanDiagDropSSID;
++        return;
++    }
++    if (!AirportWCL::validIEs(ies, length)) {
++        if (countScan) ++scanDiagDropIE;
++        return;
++    }
++
++    ieee80211com *ic = fHalService->get80211Controller();
++    if (!node->ni_chan || node->ni_chan == IEEE80211_CHAN_ANYC) {
++        if (countScan) ++scanDiagDropChannel;
++        return;
++    }
++
++    unsigned channel = ieee80211_chan2ieee(ic, node->ni_chan);
++    if (!channel || channel > 196) {
++        if (countScan) ++scanDiagDropChannelRange;
++        return;
++    }
++
++    const size_t originalIELength = length;
++    const uint32_t originalIEHash = wclDiagHash(ies, length);
++    size_t size = sizeof(AirportWCL::BeaconMetadata) + length;
++    auto metadata = static_cast<AirportWCL::BeaconMetadata *>(IOMalloc(size));
++    if (!metadata) {
++        if (countScan) ++scanDiagDropAlloc;
++        return;
++    }
++
++    *metadata = {};
++    metadata->ieLength = uint32_t(length);
++    metadata->channelSpec = uint16_t(
++        channel | (IEEE80211_IS_CHAN_5GHZ(node->ni_chan) ? 0xd000 : 0x1000));
++    metadata->channel = channel;
++    metadata->ssidLength = node->ni_esslen;
++    memcpy(metadata->ssid, node->ni_essid, node->ni_esslen);
++    memcpy(metadata->bssid, node->ni_bssid, 6);
++    metadata->rssi = IWM_MIN_DBM + node->ni_rssi;
++    metadata->interval = node->ni_intval;
++    metadata->capability = node->ni_capinfo;
++    metadata->flags = AirportWCL::SSIDPresent | AirportWCL::RSSIValid;
++    memcpy(metadata + 1, ies, length);
++
++    metadata->ieLength = uint32_t(AirportWCL::selectWPA2TransitionMode(
++        reinterpret_cast<uint8_t *>(metadata + 1), length));
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    const uint8_t *finalIEs = reinterpret_cast<const uint8_t *>(metadata + 1);
++    const uint32_t finalIEHash = wclDiagHash(finalIEs, metadata->ieLength);
++    const bool finalIEValid = AirportWCL::validIEs(finalIEs, metadata->ieLength);
++#endif
++    size_t messageSize = sizeof(*metadata) + metadata->ieLength;
++
++    bool logSample = false;
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    if (countScan && scanDiagPayloadSamples < 2) {
++        ++scanDiagPayloadSamples;
++        logSample = true;
++
++        char ssidHex[97];
++        char iePreview[97];
++        wclDiagHex(metadata->ssid, metadata->ssidLength,
++                   ssidHex, sizeof(ssidHex));
++        wclDiagHex(finalIEs, metadata->ieLength,
++                   iePreview, sizeof(iePreview));
++
++        XYLog("%s payload: seq=%u sample=%u ptr=%p alloc=%u "
++              "msg=%u meta=%u ieRaw=%u ieFinal=%u "
++              "hashRaw=%08x hashFinal=%08x ieValid=%d\n",
++              __FUNCTION__, unsigned(scanDiagSequence),
++              unsigned(scanDiagPayloadSamples), metadata,
++              unsigned(size), unsigned(messageSize),
++              unsigned(sizeof(*metadata)), unsigned(originalIELength),
++              unsigned(metadata->ieLength), unsigned(originalIEHash),
++              unsigned(finalIEHash), finalIEValid ? 1 : 0);
++
++        XYLog("%s fields: ssidLen=%u ssidHex=%s "
++              "bssid=%02x:%02x:%02x:%02x:%02x:%02x "
++              "rssi=%d noise=%d snr=%d channel=%u "
++              "channelSpec=%04x interval=%u capability=%04x "
++              "flags=%08x iePreview=%s\n",
++              __FUNCTION__, unsigned(metadata->ssidLength), ssidHex,
++              metadata->bssid[0], metadata->bssid[1],
++              metadata->bssid[2], metadata->bssid[3],
++              metadata->bssid[4], metadata->bssid[5],
++              int(metadata->rssi), int(metadata->noise),
++              int(metadata->snr), unsigned(metadata->channel),
++              unsigned(metadata->channelSpec),
++              unsigned(metadata->interval),
++              unsigned(metadata->capability),
++              unsigned(metadata->flags), iePreview);
++
++        // Diagnostic: dump the complete final IE data in 32-byte chunks.
++        for (size_t offset = 0; offset < metadata->ieLength; offset += 32) {
++            char ieChunk[97];
++            size_t chunkLength = metadata->ieLength - offset;
++
++            if (chunkLength > 32) {
++                chunkLength = 32;
++            }
++
++            wclDiagHex(finalIEs + offset, chunkLength,
++                       ieChunk, sizeof(ieChunk));
++
++            XYLog("%s ieData: seq=%u offset=%u len=%u hex=%s\n",
++                  __FUNCTION__,
++                  unsigned(scanDiagSequence),
++                  unsigned(offset),
++                  unsigned(chunkLength),
++                  ieChunk);
++        }
++    }
++#endif
++
++    if (assocNotified && IEEE80211_ADDR_EQ(node->ni_bssid, joinBSSID)) {
++        wclBssValid = messageSize <= sizeof(wclBssInfo);
++        if (wclBssValid) {
++            bzero(wclBssInfo, sizeof(wclBssInfo));
++            memcpy(wclBssInfo, metadata, messageSize);
++        }
++    }
++
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    XYLog("[WCL-DIAG] POST201 t=%llu seq=%u ch=%u "
++          "bssid=%02x:%02x:%02x:%02x:%02x:%02x ie=%u msg=%u\n",
++          (unsigned long long)mach_absolute_time(),
++          unsigned(scanDiagSequence),
++          unsigned(metadata->channel),
++          unsigned(metadata->bssid[0]), unsigned(metadata->bssid[1]),
++          unsigned(metadata->bssid[2]), unsigned(metadata->bssid[3]),
++          unsigned(metadata->bssid[4]), unsigned(metadata->bssid[5]),
++          unsigned(metadata->ieLength),
++          unsigned(messageSize));
++#endif
++    IOReturn postStatus = instance->postMessage(
++        this, AirportWCL::ScanResult, metadata, messageSize, true);
++
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    if (logSample) {
++        XYLog("%s postResult: seq=%u id=%u ptr=%p "
++              "msg=%u alloc=%u status=%d\n",
++              __FUNCTION__, unsigned(scanDiagSequence),
++              unsigned(AirportWCL::ScanResult), metadata,
++              unsigned(messageSize), unsigned(size), int(postStatus));
++    }
++#else
++    (void)logSample;
++#endif
++
++    if (countScan) {
++        ++scanDiagPublished;
++        if (postStatus == kIOReturnSuccess)
++            ++scanDiagPostOK;
++        else
++            ++scanDiagPostFail;
++    }
++
++    IOFree(metadata, size);
++}
++
++void AirportItlwmSkywalkInterface::clearWCLPMKSA()
++{
++    auto ic = fHalService->get80211Controller();
++    ieee80211_pmk *pmk;
++    while ((pmk = TAILQ_FIRST(&ic->ic_pmksa))) {
++        TAILQ_REMOVE(&ic->ic_pmksa, pmk, pmk_next);
++        explicit_bzero(pmk, sizeof(*pmk));
++        ::free(pmk);
++    }
++}
++
++IOReturn AirportItlwmSkywalkInterface::setCLEAR_PMKSA_CACHE(void *)
++{
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(11));
++}
++
++IOReturn AirportItlwmSkywalkInterface::installWCLKey(apple80211_key *key)
++{
++    static_assert(sizeof(apple80211_key) == 0x94, "WCL cipher key layout");
++    if (!key || !AirportWCL::validCipherKey(key->key_cipher_type, key->key_len,
++            key->key_flags, key->key_index, key->key_rsc_len))
++        return kIOReturnBadArgument;
++    auto ic = fHalService->get80211Controller();
++    auto ni = ic->ic_bss;
++    if (!ic->ic_wcl_enterprise || !ni || ic->ic_state != IEEE80211_S_RUN)
++        return kIOReturnNotReady;
++    if (key->key_cipher_type == APPLE80211_CIPHER_PMK ||
++        key->key_cipher_type == APPLE80211_CIPHER_PMKSA ||
++        key->key_cipher_type == APPLE80211_CIPHER_MSK) {
++        // WCL's native user-client rejects PTK/GTK, and delivers a PMK/MSK
++        // instead. Use the existing net80211 four-way/group-key handshake.
++        if (!ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms))
++            return kIOReturnBadArgument;
++        uint8_t any = 0;
++        for (auto byte : key->key_ea.octet) any |= byte;
++        if (any && !IEEE80211_ADDR_EQ(key->key_ea.octet, ni->ni_bssid))
++            return kIOReturnBadArgument;
++        auto pmk = ieee80211_pmksa_add(ic, (enum ieee80211_akm)ni->ni_rsnakms,
++                                     ni->ni_macaddr, key->key, 0);
++        IOReturn result = pmk ? kIOReturnSuccess : kIOReturnNoMemory;
++        return result;
++    }
++    return kIOReturnUnsupported;
++}
++
++IOReturn AirportItlwmSkywalkInterface::accessWCLRSN(apple80211_rsn_ie_data *data, bool write)
++{
++    if (!data) return kIOReturnBadArgument;
++    auto ic = fHalService->get80211Controller();
++    if (write) {
++        if (!AirportWCL::validRSNOverride(data->ie, data->len))
++            return kIOReturnBadArgument;
++        // net80211 constructs negotiated IEs for its own key handshake.
++        return kIOReturnUnsupported;
++
++    }
++    const uint8_t *ie = ic->ic_bss ? ic->ic_bss->ni_rsnie : nullptr;
++    if (!ie) return kIOReturnNotReady;
++    size_t length = size_t(ie[1]) + 2;
++    if (length > sizeof(data->ie)) return kIOReturnBadArgument;
++    bzero(data, sizeof(*data));
++    data->version = APPLE80211_VERSION;
++    data->len = length;
++    memcpy(data->ie, ie, length);
++    return kIOReturnSuccess;
++}
++
++IOReturn AirportItlwmSkywalkInterface::beginWCLJoin(apple80211AssocCandidates *request)
++{
++    AirportWCL::JoinRequest join;
++    if (!AirportWCL::decodeJoin(request, 0x2cc, join)) {
++        return kIOReturnBadArgument;
++    }
++    return startWCLJoin(join);
++}
++
++IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &join)
++{
++    auto auth = AirportWCL::classifyLegacyAuth(join);
++    bool personal = auth == AirportWCL::LegacyAuth::Personal;
++    bool enterprise = auth == AirportWCL::LegacyAuth::Enterprise;
++    bool supported = auth != AirportWCL::LegacyAuth::Invalid;
++    ieee80211com *ic = fHalService->get80211Controller();
++    // Applying a private MAC restarts firmware asynchronously. WCL can issue
++    // the association before that restart has completed; keep one request
++    // until the HAL reports READY rather than making the user retry it.
++    if (supported && !joinPending && ic->ic_wcl_mac_reconfig &&
++        (ic->ic_if.if_flags & IFF_UP)) {
++        deferredJoin = join;
++        memcpy(joinBSSID, join.bssid, sizeof(joinBSSID));
++        explicit_bzero(&join, sizeof(join));
++        joinDeferred = joinPending = true;
++        joinTimer->setTimeoutMS(30000);
++        return kIOReturnSuccess;
++    }
++    if (!supported || !(ic->ic_if.if_flags & IFF_RUNNING) || joinPending || scanPending) {
++        explicit_bzero(&join, sizeof(join));
++        return !supported ? kIOReturnUnsupported : kIOReturnBusy;
++    }
++    if (ic->ic_state == IEEE80211_S_RUN || ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
++        leaveWCLNetwork();
++    ieee80211_disable_rsn(ic);
++    ieee80211_disable_wep(ic);
++    explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
++    clearWCLPMKSA();
++    ic->ic_flags &= ~(IEEE80211_F_AUTO_JOIN | IEEE80211_F_PSK);
++    ic->ic_wcl_enterprise = enterprise;
++
++    if (personal || enterprise) {
++        ieee80211_wpaparams wpa = {};
++        wpa.i_enabled = 1;
++        if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA_PSK))
++            wpa.i_protos |= IEEE80211_WPA_PROTO_WPA1;
++        if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA2 | APPLE80211_AUTHTYPE_WPA2_PSK |
++                              APPLE80211_AUTHTYPE_SHA256_PSK | APPLE80211_AUTHTYPE_SHA256_8021X))
++            wpa.i_protos |= IEEE80211_WPA_PROTO_WPA2;
++        if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA_PSK | APPLE80211_AUTHTYPE_WPA2_PSK))
++            wpa.i_akms |= IEEE80211_WPA_AKM_PSK;
++        if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA2))
++            wpa.i_akms |= IEEE80211_WPA_AKM_8021X;
++        if (join.upperAuth & APPLE80211_AUTHTYPE_SHA256_PSK) {
++            wpa.i_akms |= IEEE80211_WPA_AKM_SHA256_PSK;
++            wpa.i_akms |= IEEE80211_WPA_AKM_PSK;
++        }
++        if (join.upperAuth & APPLE80211_AUTHTYPE_SHA256_8021X)
++            wpa.i_akms |= IEEE80211_WPA_AKM_SHA256_8021X;
++        wpa.i_ciphers = IEEE80211_WPA_CIPHER_CCMP | IEEE80211_WPA_CIPHER_TKIP;
++        if (join.rsnLength >= 8 && join.rsn[0] == IEEE80211_ELEMID_RSN &&
++            join.rsn[4] == 0 && join.rsn[5] == 0x0f && join.rsn[6] == 0xac) {
++            if (join.rsn[7] == 2) wpa.i_groupcipher = IEEE80211_WPA_CIPHER_TKIP;
++            if (join.rsn[7] == 4) wpa.i_groupcipher = IEEE80211_WPA_CIPHER_CCMP;
++        }
++        int error = ieee80211_ioctl_setwpaparms(ic, &wpa);
++        if (error && error != ENETRESET) {
++            explicit_bzero(&join, sizeof(join));
++            return kIOReturnBadArgument;
++        }
++        if (personal) {
++            memcpy(ic->ic_psk, join.key, sizeof(ic->ic_psk));
++            ic->ic_flags |= IEEE80211_F_PSK;
++        } else if (join.keyLength == IEEE80211_PMK_LEN) {
++            bool cached = true;
++            if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA2))
++                cached = ieee80211_pmksa_add(ic, IEEE80211_AKM_8021X, join.bssid, join.key, 0) != nullptr;
++            if (cached && (join.upperAuth & APPLE80211_AUTHTYPE_SHA256_8021X))
++                cached = ieee80211_pmksa_add(ic, IEEE80211_AKM_SHA256_8021X, join.bssid, join.key, 0) != nullptr;
++            if (!cached) {
++                clearWCLPMKSA();
++                explicit_bzero(&join, sizeof(join));
++                return kIOReturnNoMemory;
++            }
++        }
++    } else if (auth == AirportWCL::LegacyAuth::Wep) {
++        ieee80211_nwkey keys = {};
++        keys.i_wepon = IEEE80211_NWKEY_WEP;
++        keys.i_defkid = join.keyIndex + 1;
++        keys.i_key[join.keyIndex].i_keylen = join.keyLength;
++        keys.i_key[join.keyIndex].i_keydat = join.key;
++        int error = ieee80211_ioctl_setnwkeys(ic, &keys);
++        if (error && error != ENETRESET) {
++            explicit_bzero(&join, sizeof(join));
++            return kIOReturnBadArgument;
++        }
++    }
++    ic->ic_des_esslen = join.ssidLength;
++    memcpy(ic->ic_des_essid, join.ssid, sizeof(ic->ic_des_essid));
++    memcpy(ic->ic_des_bssid, join.bssid, 6);
++    memcpy(joinBSSID, join.bssid, 6);
++    ic->ic_flags |= IEEE80211_F_DESBSSID;
++    ic->ic_wcl_join_requested = true;
++    ic->ic_wcl_scan_requested = false;
++    current_authtype_lower = join.lowerAuth;
++    current_authtype_upper = join.upperAuth;
++    explicit_bzero(&join, sizeof(join));
++    wclBssValid = false;
++    joinPending = true;
++    assocNotified = firstBeaconNotified = portAuthorized = false;
++    wclAssociatedBeacons = 0;
++    bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
++    disassocIsVoluntary = false;
++    joinTimer->setTimeoutMS(30000);
++    if (ic->ic_state != IEEE80211_S_SCAN && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
++        joinPending = false;
++        joinTimer->cancelTimeout();
++        ic->ic_wcl_join_requested = false;
++        clearWCLPMKSA();
++        ic->ic_wcl_enterprise = false;
++        explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
++        return kIOReturnError;
++    }
++    return kIOReturnSuccess;
++}
++
++void AirportItlwmSkywalkInterface::resumeWCLJoin()
++{
++    if (!joinDeferred || wclStopping)
++        return;
++    AirportWCL::JoinRequest join = deferredJoin;
++    explicit_bzero(&deferredJoin, sizeof(deferredJoin));
++    joinDeferred = joinPending = false;
++    joinTimer->cancelTimeout();
++    IOReturn status = startWCLJoin(join);
++    explicit_bzero(&join, sizeof(join));
++    if (status != kIOReturnSuccess) {
++        joinPending = true;
++        finishWCLJoin(1, 0, status);
++    }
++}
++
++void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reason, IOReturn driverStatus)
++{
++    if (!joinPending)
++        return;
++    AirportWCL::ConnectionEvent event = {};
++    event.status = status;
++    event.reason = reason;
++    memcpy(event.peers[0].bssid, joinBSSID, 6);
++    event.peers[0].driverStatus = driverStatus;
++    joinPending = false;
++    joinDeferred = false;
++    explicit_bzero(&deferredJoin, sizeof(deferredJoin));
++    joinTimer->cancelTimeout();
++    instance->postMessage(this, AirportWCL::ConnectComplete, &event, sizeof(event), true);
++    if (status) {
++        portAuthorized = false;
++        updateWCLLinkQuality(true);
++        ieee80211com *ic = fHalService->get80211Controller();
++        ic->ic_wcl_join_requested = false;
++        clearWCLPMKSA();
++        ic->ic_wcl_enterprise = false;
++        explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
++    }
++}
++
++void AirportItlwmSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventSource *)
++{
++    auto self = OSDynamicCast(AirportItlwmSkywalkInterface, owner);
++    if (self && !self->wclStopping) {
++        self->finishWCLJoin(1, 1004, kIOReturnTimeout);
++        self->leaveWCLNetwork();
++    }
++}
++
++IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
++{
++    ieee80211com *ic = fHalService->get80211Controller();
++    portAuthorized = false;
++    updateWCLLinkQuality(true);
++    joinPending = false;
++    joinDeferred = false;
++    explicit_bzero(&deferredJoin, sizeof(deferredJoin));
++    joinTimer->cancelTimeout();
++    ic->ic_wcl_join_requested = false;
++    wclAssociatedBeacons = 0;
++    wclBssValid = false;
++    disassocIsVoluntary = true;
++    ic->ic_deauth_reason = IEEE80211_REASON_AUTH_LEAVE;
++    if (ic->ic_state > IEEE80211_S_SCAN)
++        ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
++    ieee80211_disable_rsn(ic);
++    ieee80211_disable_wep(ic);
++    explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
++    clearWCLPMKSA();
++    ic->ic_wcl_enterprise = false;
++    ic->ic_flags &= ~(IEEE80211_F_PSK | IEEE80211_F_DESBSSID);
++    ic->ic_des_esslen = 0;
++    bzero(ic->ic_des_essid, sizeof(ic->ic_des_essid));
++    return kIOReturnSuccess;
++}
++
++IOReturn AirportItlwmSkywalkInterface::abortWCLJoin()
++{
++    leaveWCLNetwork();
++    instance->postMessage(this, AirportWCL::JoinAbortComplete, nullptr, 0, true);
++    return kIOReturnSuccess;
++}
++
++void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
++{
++    if (wclStopping)
++        return;
++    portAuthorized = up;
++    if (!up && wclLinkIndicated) {
++        AirportWCL::LinkStatusEvent event = {};
++        memcpy(event.bssid, joinBSSID, sizeof(event.bssid));
++        event.reason = 255;
++        wclLinkIndicated = false;
++        wclBssValid = false;
++        instance->postMessage(this, AirportWCL::LinkStatus, &event, sizeof(event), true);
++    }
++    if (up && joinPending && firstBeaconNotified)
++        finishWCLJoin(0, 0, kIOReturnSuccess);
++    updateWCLLinkQuality(true);
++}
++
++void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
++{
++    if (wclStopping)
++        return;
++    // Firmware initialization runs on systq, outside the native PostOffice gate.
++    // Serialize only lifecycle notifications; never run synchronous WCL ioctls here.
++    if ((code == IEEE80211_EVT_DRIVER_RESET_BEGIN || code == IEEE80211_EVT_DRIVER_READY ||
++         code == IEEE80211_EVT_DRIVER_STOPPED) && !instance->getWorkQueue()->inGate()) {
++        _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(12),
++                                reinterpret_cast<void *>(uintptr_t(code)));
++        return;
++    }
++    ieee80211com *ic = fHalService->get80211Controller();
++    switch (code) {
++        case IEEE80211_EVT_COUNTRY_CODE_UPDATE:
++            deferWCLCountryUpdate();
++            break;
++        case IEEE80211_EVT_DRIVER_RESET_BEGIN: {
++            portAuthorized = false;
++            updateWCLLinkQuality(true);
++            if (ic->ic_wcl_mac_reconfig) {
++                break;
++            }
++            uint32_t reset = 0; // Native resetInterfacesBegin.
++            instance->postMessage(this, AirportWCL::ResetInterface, &reset, sizeof(reset), true);
++            break;
++        }
++        case IEEE80211_EVT_DRIVER_READY:
++        case IEEE80211_EVT_DRIVER_STOPPED: {
++            bool ready = code == IEEE80211_EVT_DRIVER_READY;
++            if (!ready) {
++                finishWCLScan(ic->ic_wcl_mac_reconfig ? kIOReturnAborted : kIOReturnOffline);
++                finishWCLJoin(1, 0, kIOReturnOffline);
++                portAuthorized = false;
++                updateWCLLinkQuality(true);
++                ic->ic_wcl_join_requested = false;
++                clearWCLPMKSA();
++                ic->ic_wcl_enterprise = false;
++                explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
++            }
++            // An address application is requested by WCL itself, not a new
++            // adapter reset. Replaying firmware-load events here rotates the
++            // scan MAC again and recursively restarts the card.
++            if (AirportWCL::consumeMacReconfiguration(ic->ic_wcl_mac_reconfig, ready)) {
++                if (ready)
++                    resumeWCLJoin();
++                break;
++            }
++            if (ready) {
++                uint32_t reset = 1; // Native resetInterfacesComplete, only after HAL success.
++                instance->postMessage(this, AirportWCL::ResetInterface, &reset, sizeof(reset), true);
++            }
++            AirportWCL::DriverAvailability event = {};
++            event.version = 3;
++            event.available = ready;
++            event.reason = ready ? 0xe0821803 : 0xe0821804;
++            instance->postMessage(this, AirportWCL::DriverAvailable, &event, sizeof(event), true);
++            if (ready)
++                resumeWCLJoin();
++            break;
++        }
++        case IEEE80211_EVT_BEACON: {
++            auto beacon = static_cast<ieee80211_beacon_event *>(data);
++            if (!beacon)
++                break;
++
++            if (scanPending)
++                ++scanDiagBeaconEvents;
++
++            if (!beacon->node) {
++                if (scanPending)
++                    ++scanDiagDropNode;
++                break;
++            }
++            // Retain the actual associated beacon, including its advancing TSF.
++            // WCL polls BEACON_INFO to distinguish fresh reception from a stale BSS.
++            if (assocNotified && (joinPending || portAuthorized) &&
++                IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID) &&
++                beacon->frame && beacon->frame_length >= 36 &&
++                beacon->frame_length <= 0x800 &&
++                (beacon->frame[0] & 0xfc) == IEEE80211_FC0_SUBTYPE_BEACON) {
++                uint32_t length = uint32_t(beacon->frame_length);
++                bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
++                memcpy(wclBeaconInfo, &length, sizeof(length));
++                memcpy(wclBeaconInfo + 4, beacon->frame, length);
++                ++wclAssociatedBeacons;
++                ++wclLqmBeacons;
++                // WCL has no legacy LQMData instance at createLQMData().
++                // Send the snapshot consumed by WCL instead of legacy 227/229.
++                if (portAuthorized && (wclLqmBeacons % 8 == 0)) {
++#if __IO80211_TARGET == __MAC_15_2
++                    apple80211_rssi_data rssi = {};
++                    if (getRSSI(&rssi) == kIOReturnSuccess) {
++                        AirportWCL::SequoiaLqmUpdate update = {};
++                        update.rssiValid = 1;
++                        update.rssi = rssi.aggregate_rssi;
++                        instance->postMessage(this, AirportWCL::LqmUpdate,
++                            &update, sizeof(update), true);
++                    }
++#else
++                    AirportWCL::LqmBeaconUpdate update;
++                    if (AirportWCL::makeBeaconUpdate(
++                            wclLqmBeacons - wclLqmReportedBeacons, update)) {
++                        instance->postMessage(this, AirportWCL::LqmUpdate,
++                            &update, sizeof(update), true);
++                        wclLqmReportedBeacons = wclLqmBeacons;
++                    }
++#endif
++                    updateWCLLinkQuality();
++                }
++            }
++            if (scanPending || joinPending || ic->ic_state == IEEE80211_S_SCAN ||
++                (portAuthorized && IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID)))
++                publishWCLBeacon(beacon->node, beacon->ies, beacon->length);
++            if (joinPending && assocNotified && !firstBeaconNotified &&
++                IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID)) {
++                AirportWCL::FirstBeaconEvent event = {};
++                memcpy(event.peer.bssid, joinBSSID, 6);
++                if (!wclBssValid)
++                    break;
++                firstBeaconNotified = true;
++                AirportWCL::LinkStatusEvent link = {};
++                memcpy(link.bssid, joinBSSID, sizeof(link.bssid));
++                link.up = 1;
++                link.reason = 255;
++                wclLinkIndicated = true;
++                instance->postMessage(this, AirportWCL::LinkStatus, &link, sizeof(link), true);
++                instance->postMessage(this, AirportWCL::FirstBeacon, &event, sizeof(event), true);
++                if (portAuthorized)
++                    finishWCLJoin(0, 0, kIOReturnSuccess);
++            }
++            break;
++        }
++        case IEEE80211_EVT_SCAN_DONE:
++            if (scanPending) {
++                if (scanSkipCompletion)
++                    scanSkipCompletion = false;
++                else {
++                    scanCompleted = true;
++                    scanSource->setTimeoutMS(0);
++                    scanSource->enable();
++                }
++            }
++            break;
++        case IEEE80211_EVT_STA_ASSOC_DONE:
++            if (joinPending && !assocNotified) {
++                AirportWCL::AssociationEvent event = {};
++                event.status = ic->ic_assoc_status;
++                memcpy(event.bssid, joinBSSID, 6);
++                event.driverStatus = event.status ? kIOReturnError : kIOReturnSuccess;
++                assocNotified = !event.status;
++                instance->postMessage(this, AirportWCL::AssocComplete, &event, sizeof(event), true);
++                if (event.status)
++                    finishWCLJoin(event.status, 0, kIOReturnError);
++            }
++            break;
++        case IEEE80211_EVT_STA_DEAUTH: {
++            portAuthorized = false;
++            updateWCLLinkQuality(true);
++            AirportWCL::DeauthEvent event = {};
++            event.reason = ic->ic_deauth_reason;
++            if (ic->ic_bss)
++                memcpy(event.bssid, ic->ic_bss->ni_bssid, 6);
++            instance->postMessage(this, AirportWCL::Deauth, &event, sizeof(event), true);
++            finishWCLJoin(1, event.reason, kIOReturnOffline);
++            break;
++        }
++        default: break;
++    }
++}
++
++IOReturn AirportItlwmSkywalkInterface::getWCL_VALID_CHANNEL_COUNT(unsigned long *count)
++{
++    if (!count)
++        return kIOReturnBadArgument;
++    *count = 0;
++    ieee80211com *ic = fHalService->get80211Controller();
++    for (unsigned i = 1; i < IEEE80211_CHAN_MAX; ++i)
++        if (isset(ic->ic_chan_active, i))
++            ++*count;
++    return kIOReturnSuccess;
++}
++
++IOReturn AirportItlwmSkywalkInterface::setWCL_LINK_STATE_UPDATE(apple80211_wcl_update_link_state *data)
++{
++    if (!data)
++        return kIOReturnBadArgument;
++#if __IO80211_TARGET == __MAC_15_2
++    const auto bytes = reinterpret_cast<const uint8_t *>(data);
++    if (bytes[6]) {
++        if (bytes[8])
++            setCurrentApAddress(reinterpret_cast<ether_addr *>(data));
++        if (bytes[7])
++            setLinkState(kIO80211NetworkLinkUp, 0, false, 0);
++    } else {
++        uint32_t debounce = AirportWCL::read32(bytes + 12);
++        setCurrentApAddress(nullptr);
++        setLinkState(kIO80211NetworkLinkDown, 0, debounce != 0, debounce);
++    }
++    IOReturn status = kIOReturnSuccess;
++#else
++    IOReturn status = IO80211InfraInterface::setWCL_LINK_STATE_UPDATE(data);
++#endif
++    if (status == kIOReturnSuccess)
++        updateWCLLinkQuality(true);
++    return status;
++}
++
++IOReturn AirportItlwmSkywalkInterface::getWCL_BSS_INFO(apple80211_beacon_msg *data)
++{
++    if (!data)
++        return kIOReturnBadArgument;
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(5), data);
++}
++
++IOReturn AirportItlwmSkywalkInterface::getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *data)
++{
++    if (!data)
++        return kIOReturnBadArgument;
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(6), data);
++}
++
++IOReturn AirportItlwmSkywalkInterface::copyWCLExtendedBss(void *data)
++{
++    ieee80211com *ic = fHalService->get80211Controller();
++    if (!data || !ic->ic_bss || ic->ic_state != IEEE80211_S_RUN)
++        return kIOReturnNotReady;
++    static_assert(sizeof(apple80211_rate_set_data) == 0xbc, "Extended BSS rates size");
++    static_assert(sizeof(apple80211_mcs_index_set_data) == 0x10, "Extended BSS MCS size");
++    auto bytes = static_cast<uint8_t *>(data);
++#if __IO80211_TARGET == __MAC_15_2
++    bzero(bytes, 0x1e0);
++#else
++    bzero(bytes, 0x214);
++#endif
++    IOReturn status = getRATE_SET(reinterpret_cast<apple80211_rate_set_data *>(bytes));
++    if (status)
++        return status;
++    status = getMCS_INDEX_SET(reinterpret_cast<apple80211_mcs_index_set_data *>(bytes + 0xbc));
++    if (status)
++        return status;
++    apple80211_vht_mcs_index_set_data vht = {};
++    vht.version = APPLE80211_VERSION;
++    vht.mcs_map = 0xffff;
++    if (ic->ic_bss->ni_flags & IEEE80211_NODE_VHT)
++        vht.mcs_map = ic->ic_bss->ni_vht_mcsinfo.tx_mcs_map;
++    memcpy(bytes + 0xcc, &vht, sizeof(vht));
++    // Native updateMCSSet uses version + a 16-bit HE MCS/NSS map (8 bytes).
++    uint32_t heVersion = APPLE80211_VERSION;
++    uint16_t heMap = 0xffff;
++    if (ic->ic_bss->ni_flags & IEEE80211_NODE_HE) {
++        bool wide = ic->ic_bss->ni_chw == IEEE80211_CHAN_WIDTH_160;
++        heMap = htole16(ieee80211_he_mcs_intersection(
++            le16toh(wide ? ic->ic_he_mcs_nss_supp.rx_mcs_160 : ic->ic_he_mcs_nss_supp.rx_mcs_80),
++            le16toh(wide ? ic->ic_bss->ni_he_mcs_nss_supp.tx_mcs_160 : ic->ic_bss->ni_he_mcs_nss_supp.tx_mcs_80)));
++    }
++    memcpy(bytes + 0xd4, &heVersion, sizeof(heVersion));
++    memcpy(bytes + 0xd8, &heMap, sizeof(heMap));
++    if (ic->ic_flags & IEEE80211_F_RSNON)
++#if __IO80211_TARGET == __MAC_15_2
++        ieee80211_add_rsn(bytes + 0xdd, ic, ic->ic_bss);
++#else
++        ieee80211_add_rsn(bytes + 0x113, ic, ic->ic_bss);
++#endif
++    return kIOReturnSuccess;
++}
++
++IOReturn AirportItlwmSkywalkInterface::setWCL_UPDATE_FAST_LANE(apple80211_fastlane *data)
++{
++    if (!data)
++        return kIOReturnBadArgument;
++    /*
++     * Cisco/Apple Fast Lane: macOS asks the driver to enable it right after
++     * the association completes when the AP advertises it (e.g. Aironet 3800).
++     * This adapter has no Fast Lane QoS marking, but returning an error here
++     * makes WCL treat it as "Update Bss fail" and tear the link down ~0.4 s
++     * after LINK_STATE_IS_UP. Accept the request and ignore it.
++     */
++    return kIOReturnSuccess;
++}
++
++IOReturn AirportItlwmSkywalkInterface::getWCL_LOW_LATENCY_INFO(apple80211_low_latency_info *data)
++{
++    if (!data)
++        return kIOReturnBadArgument;
++    // No low-latency or P2P session is implemented by this adapter.
++    bzero(data, 4);
++    return kIOReturnSuccess;
++}
++
++IOReturn AirportItlwmSkywalkInterface::getWCL_CHANNELS_INFO(apple80211ChannelInfo *data)
++{
++    if (!data)
++        return kIOReturnBadArgument;
++    auto info = reinterpret_cast<AirportWCL::ChannelInfo *>(data);
++    bzero(info, sizeof(*info));
++    ieee80211com *ic = fHalService->get80211Controller();
++    for (unsigned i = 1; i < IEEE80211_CHAN_MAX && info->count < 400; ++i) {
++        if (!isset(ic->ic_chan_active, i))
++            continue;
++        const ieee80211_channel *channel = &ic->ic_channels[i];
++        auto &entry = info->channels[info->count++];
++        entry.channel = i;
++        entry.channelSpec = uint16_t(i | (IEEE80211_IS_CHAN_5GHZ(channel) ? 0xd000 : 0x1000));
++        if (channel->ic_flags & IEEE80211_CHAN_DFS)
++            entry.flags |= 2;
++        if (channel->ic_flags & IEEE80211_CHAN_PASSIVE)
++            entry.flags |= 4;
++    }
++    apple80211_country_code_data country = {};
++    if (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess)
++        memcpy(info->country, country.cc, 3);
++    return info->count ? kIOReturnSuccess : kIOReturnNotReady;
++}
++
++IOReturn AirportItlwmSkywalkInterface::getCHANNELS_INFO(apple80211_channels_info *data)
++{
++    if (!data)
++        return kIOReturnBadArgument;
++    if (!_fCommandGate)
++        return kIOReturnNotReady;
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(13), data);
++}
++
++IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
++{
++    auto info = static_cast<AirportWCL::NativeChannelInfo *>(data);
++    bzero(info, sizeof(*info));
++    ieee80211com *ic = fHalService->get80211Controller();
++    for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i) {
++        const ieee80211_channel *channel = &ic->ic_channels[i];
++        if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
++            continue;
++        AirportWCL::appendChannel(*info, i, IEEE80211_IS_CHAN_5GHZ(channel),
++            channel->ic_flags & IEEE80211_CHAN_DFS,
++            channel->ic_flags & IEEE80211_CHAN_PASSIVE,
++            IEEE80211_IS_CHAN_HT40(channel) || IEEE80211_IS_CHAN_VHT40(channel),
++            IEEE80211_IS_CHAN_VHT80(channel));
++    }
++    apple80211_country_code_data country = {};
++    if (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess)
++        memcpy(info->country, country.cc, sizeof(country.cc));
++    return info->count ? kIOReturnSuccess : kIOReturnNotReady;
++}
++
++IOReturn AirportItlwmSkywalkInterface::getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters *data)
++{
++    if (!data)
++        return kIOReturnBadArgument;
++    if (!_fCommandGate)
++        return kIOReturnNotReady;
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(14), data);
++}
++
++IOReturn AirportItlwmSkywalkInterface::copyWCLTrafficCounters(void *data)
++{
++    ieee80211com *ic = fHalService->get80211Controller();
++    uint64_t timestamp;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &timestamp);
++    const auto counters = AirportWCL::makeTrafficCounters(
++        ic->ic_wcl_tx_packets, ic->ic_wcl_rx_packets, timestamp);
++    memcpy(data, &counters, sizeof(counters));
++    return kIOReturnSuccess;
++}
++
++IOReturn AirportItlwmSkywalkInterface::setWCL_SET_SCAN_HOME_AWAY_TIME(scanHomeAndAwayTime *data)
++{
++    if (!data)
++        return kIOReturnBadArgument;
++    if (!_fCommandGate)
++        return kIOReturnNotReady;
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(15), data);
++}
++#endif
++
++#ifdef AIRPORT_WCL
++IOReturn AirportItlwmSkywalkInterface::getBEACON_INFO(apple80211_beacon_info_t *data)
++{
++    if (!_fCommandGate || !data)
++        return kIOReturnNotReady;
++    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(7), data);
++}
++#endif
+--- a/include/HAL/ItlDriverController.hpp
++++ b/include/HAL/ItlDriverController.hpp
+@@ -20,6 +20,8 @@
+ public:
+     
+     virtual void clearScanningFlags() = 0;
++    virtual bool isScanning() = 0;
++    virtual int abortScan() { return 0; }
+     
+     virtual IOReturn setMulticastList(IOEthernetAddress *addr, int count) = 0;
+ };
+--- a/itlwm/hal_iwm/ItlIwm.hpp
++++ b/itlwm/hal_iwm/ItlIwm.hpp
+@@ -41,9 +41,30 @@
+     void free() override;
+     virtual bool attach(IOPCIDevice *device) override;
+     virtual void detach(IOPCIDevice *device) override;
++#ifdef AIRPORT_VTD
++    bool inRateControlGate() {
++        return getMainWorkLoop()->inGate();
++    }
++
++    template <typename Action>
++    IOReturn runRateControlAction(Action action) {
++        if (inRateControlGate())
++            return action();
++        return getMainCommandGate()->runAction(
++            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
++                return (*static_cast<Action *>(arg0))();
++            }, &action);
++    }
++#endif
+     IOReturn enable(IONetworkInterface *netif) override;
+     IOReturn disable(IONetworkInterface *netif) override;
+     virtual struct ieee80211com *get80211Controller() override;
++#ifdef AIRPORT_WCL
++    IOReturn setScanHomeAwayTime(uint32_t milliseconds) override {
++        com.sc_ic.ic_wcl_scan_away_time_ms = milliseconds;
++        return kIOReturnSuccess;
++    }
++#endif
+     
+     static bool intrFilter(OSObject *object, IOFilterInterruptEventSource *src);
+     static IOReturn _iwm_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
+@@ -77,6 +98,8 @@
+     
+     //driver controller
+     virtual void clearScanningFlags() override;
++    virtual bool isScanning() override;
++    virtual int abortScan() override;
+     
+     virtual IOReturn setMulticastList(IOEthernetAddress *addr, int count) override;
+     
+@@ -424,6 +447,7 @@
+     IOPCIDevice *pciNub;
+     struct pci_attach_args pci;
+     struct iwm_softc com;
++    bool fScanAbortPending;
+ };
+ 
+ #endif /* ItlIwm_hpp */
+--- a/itlwm/hal_iwm/ItlIwm.cpp
++++ b/itlwm/hal_iwm/ItlIwm.cpp
+@@ -20,8 +20,34 @@
+ void ItlIwm::
+ detach(IOPCIDevice *device)
+ {
++#ifdef AIRPORT_VTD
++    getMainCommandGate()->runAction(
++        [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
++            auto that = static_cast<ItlIwm *>(arg0);
++            auto pci = static_cast<IOPCIDevice *>(arg1);
++            that->dmaDetaching = true;
++            that->dmaEpoch++;
++            that->com.sc_ic.ic_ac.ac_if.if_flags &= ~(IFF_UP | IFF_RUNNING);
++            that->com.sc_ic.ic_state = IEEE80211_S_INIT;
++            timeout_del(&that->com.sc_ic.ic_bgscan_timeout);
++            that->com.sc_flags |= IWM_FLAG_SHUTDOWN;
++            that->com.sc_generation++;
++            pci->setBusMasterEnable(false);
++            auto intr = that->com.ih;
++            if (intr && intr->intr)
++                intr->intr->disable();
++            for (unsigned int i = 0; i < nitems(that->com.txq); i++)
++                that->iwm_reset_tx_ring(&that->com, &that->com.txq[i]);
++            return kIOReturnSuccess;
++        }, this, device);
++#endif
+     struct _ifnet *ifp = &com.sc_ic.ic_ac.ac_if;
+     struct iwm_softc *sc = &com;
++#ifdef AIRPORT_VTD
++    releaseAll();
++    taskq_destroy(systq);
++    taskq_destroy(com.sc_nswq);
++#endif
+     
+     for (int txq_i = 0; txq_i < nitems(sc->txq); txq_i++)
+         iwm_free_tx_ring(sc, &sc->txq[txq_i]);
+@@ -31,9 +57,14 @@
+     iwm_dma_contig_free(&sc->kw_dma);
+     iwm_dma_contig_free(&sc->sched_dma);
+     iwm_dma_contig_free(&sc->fw_dma);
++#ifdef AIRPORT_VTD
++    iwm_free_fw_paging(sc);
++#endif
+     ieee80211_ifdetach(ifp);
++#ifndef AIRPORT_VTD
+     taskq_destroy(systq);
+     taskq_destroy(com.sc_nswq);
++#endif
+     releaseAll();
+ }
+ 
+@@ -42,6 +73,11 @@
+ {
+     pci.pa_tag = device;
+     pci.workloop = getMainWorkLoop();
++#ifdef AIRPORT_VTD
++    if (!prepareDma(device, 36))
++        return false;
++    pci.pa_dmat = dmaArena;
++#endif
+     if (!iwm_attach(&com, &pci)) {
+         detach(device);
+         releaseAll();
+@@ -139,7 +175,38 @@
+ {
+     com.sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+ }
++bool ItlIwm::isScanning()
++{
++    return (com.sc_flags & IWM_FLAG_SCANNING) != 0;
++}
+ 
++int ItlIwm::abortScan()
++{
++    struct iwm_softc *sc = &com;
++    if ((sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)) == 0) {
++        sc->sc_ic.ic_flags &= ~IEEE80211_F_BGSCAN;
++        return 0;
++    }
++    if (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)) {
++        sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
++        sc->sc_ic.ic_flags &= ~IEEE80211_F_BGSCAN;
++        fScanAbortPending = false;
++        return ENXIO;
++    }
++    bool wasBgscan = (sc->sc_flags & IWM_FLAG_BGSCAN) != 0;
++    sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
++    if (wasBgscan)
++        sc->sc_ic.ic_flags &= ~IEEE80211_F_BGSCAN;
++    fScanAbortPending = true;
++    int err = iwm_scan_abort(sc);
++    sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
++    if (err)
++        fScanAbortPending = false;
++    XYLog("%s: abortScan err=%d wasBgscan=%d flags=0x%x\n",
++          DEVNAME(sc), err, wasBgscan ? 1 : 0, unsigned(sc->sc_flags));
++    return err;
++}
++
+ IOReturn ItlIwm::
+ setMulticastList(IOEthernetAddress *addr, int count)
+ {
+--- a/itlwm/hal_iwm/rx.cpp
++++ b/itlwm/hal_iwm/rx.cpp
+@@ -305,7 +305,7 @@
+ //        mbuf_pkthdr_setlen(m, size);
+     //    m->m_len = m->m_pkthdr.len = m->m_ext.ext_size;
+ //    err = bus_dmamap_load(data->map, m);
+-    data->map->dm_nsegs = data->map->cursor->getPhysicalSegments(m, &seg, 1);
++    data->map->dm_nsegs = bus_dmamap_packet(data->map, m, &seg, 1, true);
+ //    XYLog("map rx dm_nsegs=%d\n", data->map->dm_nsegs);
+     if (data->map->dm_nsegs == 0) {
+         XYLog("RX Map new address FAIL!!!!\n");
+@@ -1006,8 +1006,13 @@
+     
+     //    bus_dmamap_sync(sc->sc_dmat, data->map, 0, IWM_RBUF_SIZE,
+     //        BUS_DMASYNC_POSTREAD);
++    if (!bus_dmamap_read(data->map, data->m, IWM_RBUF_SIZE)) {
++        ifp->netStat->inputErrors++;
++        return;
++    }
+     m0 = data->m;
+     while (m0 && offset + minsz < IWM_RBUF_SIZE) {
++        handled = 1;
+         pkt = (struct iwm_rx_packet *)((uint8_t*)mbuf_data(m0) + offset);
+         qid = pkt->hdr.qid;
+         idx = pkt->hdr.idx;
+@@ -1037,6 +1042,8 @@
+                 break;
+                 
+             case IWM_REPLY_RX_MPDU_CMD: {
++                ++sc->sc_ic.ic_wcl_diag_rx_mpdu;
++
+                 size_t maxlen = IWM_RBUF_SIZE - offset - minsz;
+                 nextoff = offset +
+                 roundup(len, IWM_FH_RSCSR_FRAME_ALIGN);
+@@ -1163,6 +1170,7 @@
+                 SYNC_RESP_STRUCT(stats, pkt, struct iwm_notif_statistics *);
+                 memcpy(&sc->sc_stats, stats, sizeof(sc->sc_stats));
+                 sc->sc_noise = iwm_get_noise(&stats->rx.general);
++                XYLog("%s: IWM STATISTICS_NOTIFICATION sc_noise=%d", __FUNCTION__, sc->sc_noise);
+                 break;
+             }
+                 
+@@ -1257,12 +1265,19 @@
+             case IWM_SCAN_OFFLOAD_COMPLETE: {
+                 struct iwm_periodic_scan_complete *notif;
+                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_periodic_scan_complete *);
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++                XYLog("%s: RX scan complete: OFFLOAD\n", DEVNAME(sc));
++                XYLog("%s: scan diag: RX IWM_SCAN_OFFLOAD_COMPLETE\n", DEVNAME(sc));
++#endif
+                 break;
+             }
+                 
+             case IWM_SCAN_ITERATION_COMPLETE: {
+                 struct iwm_lmac_scan_complete_notif *notif;
+                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_lmac_scan_complete_notif *);
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++                XYLog("%s: RX scan complete: LMAC_ITERATION\n", DEVNAME(sc));
++#endif
+                 iwm_endscan(sc);
+                 break;
+             }
+@@ -1270,6 +1285,24 @@
+             case IWM_SCAN_COMPLETE_UMAC: {
+                 struct iwm_umac_scan_complete *notif;
+                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_umac_scan_complete *);
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++                XYLog("%s: RX scan complete: UMAC status=%u\n", DEVNAME(sc), unsigned(notif->status));
++#endif
++                if (notif->status == IWM_SCAN_OFFLOAD_ABORTED && fScanAbortPending) {
++                    fScanAbortPending = false;
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++                    XYLog("%s: scan diag: ignoring aborted IWM_SCAN_COMPLETE_UMAC\n", DEVNAME(sc));
++#endif
++                    break;
++                }
++                fScanAbortPending = false;
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++                XYLog("%s: scan diag: RX IWM_SCAN_COMPLETE_UMAC mpduAtDone=%llu qid=%u idx=%u offset=%u\n",
++                      DEVNAME(sc),
++                      (unsigned long long)sc->sc_ic.ic_wcl_diag_rx_mpdu,
++                      unsigned(pkt->hdr.qid), unsigned(pkt->hdr.idx),
++                      unsigned(offset));
++#endif
+                 iwm_endscan(sc);
+                 break;
+             }
+@@ -1277,6 +1310,10 @@
+             case IWM_SCAN_ITERATION_COMPLETE_UMAC: {
+                 struct iwm_umac_scan_iter_complete_notif *notif;
+                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_umac_scan_iter_complete_notif *);
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++                XYLog("%s: RX scan complete: UMAC_ITERATION\n", DEVNAME(sc));
++                XYLog("%s: scan diag: RX IWM_SCAN_ITERATION_COMPLETE_UMAC\n", DEVNAME(sc));
++#endif
+                 iwm_endscan(sc);
+                 break;
+             }
+@@ -1346,7 +1383,7 @@
+          * For example, uCode issues IWM_REPLY_RX when it sends a
+          * received frame to the driver.
+          */
+-        if (handled && !(qid & (1 << 7))) {
++        if (!(qid & (1 << 7)) && (handled || (qid & ~0x80) == sc->cmdqid)) {
+             iwm_cmd_done(sc, qid, idx, code);
+         }
+         
+--- a/itlwm/hal_iwm/phy.cpp
++++ b/itlwm/hal_iwm/phy.cpp
+@@ -479,6 +479,17 @@
+ int ItlIwm::
+ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
+ {
++#ifdef AIRPORT_VTD
++    if (!getMainWorkLoop()->inGate()) {
++        return getMainCommandGate()->runAction(
++            [](OSObject *, void *arg0, void *arg1, void *arg2, void *) -> IOReturn {
++                return static_cast<ItlIwm *>(arg0)->iwm_send_cmd(
++                    static_cast<iwm_softc *>(arg1), static_cast<iwm_host_cmd *>(arg2));
++            }, this, sc, hcmd);
++    }
++    uint64_t epoch = dmaEpoch;
++    bool submitted = false;
++#endif
+     struct iwm_tx_ring *ring = &sc->txq[sc->cmdqid];
+     struct iwm_tfd *desc;
+     struct iwm_tx_data *txdata;
+@@ -497,6 +508,48 @@
+     code = hcmd->id;
+     async = hcmd->flags & IWM_CMD_ASYNC;
+     idx = ring->cur;
++#ifdef AIRPORT_VTD
++    hcmd->resp_pkt = nullptr;
++    if (dmaDetaching || !ring->desc || (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)))
++        return ENXIO;
++    if (ring->data[idx].commandPending && !ring->data[idx].commandWaiting && ring->queued < IWM_TX_RING_COUNT - 1) {
++        static uint32_t reclaimLogCount = 0;
++        uint32_t count = ++reclaimLogCount;
++        if (count <= 10 || (count & 63) == 0) {
++            XYLog("%s: iwm_send_cmd: reclaimed stale slot #%u idx=%d queued=%d\n",
++                  DEVNAME(sc), count, idx, ring->queued);
++        }
++        if (ring->data[idx].m != NULL) {
++            mbuf_t stale_m = ring->data[idx].m;
++            ring->data[idx].m = NULL;
++            mbuf_freem(stale_m);
++        }
++        if (sc->sc_cmd_resp_pkt[idx] != NULL) {
++            ::free(sc->sc_cmd_resp_pkt[idx]);
++            sc->sc_cmd_resp_pkt[idx] = NULL;
++            sc->sc_cmd_resp_len[idx] = 0;
++        }
++        ring->data[idx].commandPending = false;
++        if (ring->queued > 0 && --ring->queued == 0) {
++            if (sc->sc_device_family == IWM_DEVICE_FAMILY_7000)
++                iwm_nic_unlock(sc);
++        }
++    }
++    if (ring->queued >= IWM_TX_RING_COUNT - 1 || ring->data[idx].commandPending || ring->data[idx].commandWaiting) {
++        static uint32_t enospcLogCount = 0;
++        uint32_t count = ++enospcLogCount;
++        if (count <= 10 || (count & 63) == 0) {
++            XYLog("%s: iwm_send_cmd ENOSPC #%u cmd=0x%x idx=%d queued=%d pending=%d waiting=%d\n",
++                  DEVNAME(sc), count, code, idx, ring->queued,
++                  ring->data[idx].commandPending ? 1 : 0,
++                  ring->data[idx].commandWaiting ? 1 : 0);
++        }
++        return ENOSPC;
++    }
++    if (async && (hcmd->flags & IWM_CMD_WANT_RESP))
++        return EINVAL;
++#endif
++
+     
+     for (i = 0, paylen = 0; i < nitems(hcmd->len); i++) {
+         paylen += hcmd->len[i];
+@@ -535,6 +588,12 @@
+         datasz = sizeof(cmd->data);
+     }
+     
++#ifdef AIRPORT_VTD
++    if (hdrlen + paylen > 0xfff) {
++        err = EINVAL;
++        goto out;
++    }
++#endif
+     if (paylen > datasz) {
+         /* Command is too large to fit in pre-allocated space. */
+         size_t totlen = hdrlen + paylen;
+@@ -554,11 +613,12 @@
+         mbuf_setlen(m, totlen);
+         mbuf_pkthdr_setlen(m, totlen);
+         cmd = mtod(m, struct iwm_device_cmd *);
+-        txdata->map->dm_nsegs = txdata->map->cursor->getPhysicalSegmentsWithCoalesce(m, &seg, 1);
++        txdata->map->dm_nsegs = bus_dmamap_packet(txdata->map, m, &seg, 1, false);
+         if (txdata->map->dm_nsegs == 0) {
+             XYLog("%s: could not load fw cmd mbuf (%zd bytes)\n",
+                   DEVNAME(sc), totlen);
+             mbuf_freem(m);
++            err = EIO;
+             goto out;
+         }
+ //        XYLog("map fw cmd dm_nsegs=%d\n", txdata->map->dm_nsegs);
+@@ -592,6 +652,13 @@
+         off += hcmd->len[i];
+     }
+     KASSERT(off == paylen, "off == paylen");
++    if (paylen > datasz && !bus_dmamap_write(txdata->map, txdata->m)) {
++        mbuf_freem(txdata->m);
++        txdata->m = nullptr;
++        err = EIO;
++        goto out;
++    }
++
+     
+     /* lo field is not aligned */
+     addr_lo = htole32((uint32_t)paddr);
+@@ -628,11 +695,49 @@
+ 
+     iwm_update_sched(sc, ring->qid, ring->cur, 0, 0);
+     /* Kick command ring. */
++#ifdef AIRPORT_VTD
++    txdata->commandPending = true;
++    txdata->commandWaiting = !async;
++    submitted = true;
++#endif
+     ring->queued++;
+     ring->cur = (ring->cur + 1) % IWM_TX_RING_COUNT;
+     IWM_WRITE(sc, IWM_HBUS_TARG_WRPTR, ring->qid << 8 | ring->cur);
+     
++#ifdef AIRPORT_VTD
+     if (!async) {
++        uint64_t deadline;
++        clock_interval_to_deadline(2, kSecondScale, &deadline);
++        while (epoch == dmaEpoch && txdata->commandPending) {
++            int result = getMainCommandGate()->commandSleep(desc, deadline, THREAD_UNINT);
++            if (result != THREAD_AWAKENED) {
++                if (txdata->commandPending)
++                    err = result == THREAD_TIMED_OUT ? EWOULDBLOCK : EINTR;
++                break;
++            }
++        }
++        if (epoch != dmaEpoch || generation != sc->sc_generation)
++            return ENXIO;
++        txdata->commandWaiting = false;
++        if (err && txdata->commandPending) {
++            txdata->commandPending = false;
++            if (txdata->m != NULL) {
++                mbuf_t stale_m = txdata->m;
++                txdata->m = NULL;
++                mbuf_freem(stale_m);
++            }
++            if (ring->queued > 0 && --ring->queued == 0) {
++                if (sc->sc_device_family == IWM_DEVICE_FAMILY_7000)
++                    iwm_nic_unlock(sc);
++            }
++        }
++        if (!err) {
++            hcmd->resp_pkt = reinterpret_cast<iwm_rx_packet *>(sc->sc_cmd_resp_pkt[idx]);
++            sc->sc_cmd_resp_pkt[idx] = nullptr;
++        }
++    }
++#else
++    if (!async) {
+         err = tsleep_nsec(desc, PCATCH, "iwmcmd", SEC_TO_NSEC(2));
+         if (err == 0) {
+             /* if hardware is no longer up, return error */
+@@ -649,7 +754,19 @@
+             sc->sc_cmd_resp_pkt[idx] = NULL;
+         }
+     }
++#endif
+ out:
++#ifdef AIRPORT_VTD
++    if (err) {
++        if (!submitted && txdata->m) {
++            mbuf_freem(txdata->m);
++            txdata->m = nullptr;
++        }
++        ::free(sc->sc_cmd_resp_pkt[idx]);
++        sc->sc_cmd_resp_pkt[idx] = nullptr;
++        sc->sc_cmd_resp_len[idx] = 0;
++    }
++#endif
+     splx(s);
+     
+     return err;
+@@ -728,20 +845,31 @@
+     struct iwm_tx_ring *ring = &sc->txq[sc->cmdqid];
+     struct iwm_tx_data *data;
+     
+-    if (qid != sc->cmdqid) {
++    if (qid != sc->cmdqid || idx < 0 || idx >= IWM_TX_RING_COUNT) {
+         return;    /* Not a command ack. */
+     }
+     
+     data = &ring->data[idx];
++#ifdef AIRPORT_VTD
++    if (!data->commandPending)
++        return;
++    data->commandPending = false;
++#endif
++
+     
+     if (data->m != NULL) {
+         //        bus_dmamap_sync(sc->sc_dmat, data->map, 0,
+         //            data->map->dm_mapsize, BUS_DMASYNC_POSTWRITE);
+         //        bus_dmamap_unload(sc->sc_dmat, data->map);
+-        mbuf_freem(data->m);
++        mbuf_t m = data->m;
+         data->m = NULL;
++        mbuf_freem(m);
+     }
++#ifdef AIRPORT_VTD
++    getMainCommandGate()->commandWakeup(&ring->desc[idx]);
++#else
+     wakeupOn(&ring->desc[idx]);
++#endif
+     
+     DPRINTFN(2, ("%s: command 0x%x done\n", __func__, code));
+     
+--- a/itlwm/hal_iwm/scan.cpp
++++ b/itlwm/hal_iwm/scan.cpp
+@@ -121,6 +121,9 @@
+ 
+ #include "ItlIwm.hpp"
+ #include "rs.h"
++#ifdef AIRPORT_WCL
++#include "../../AirportItlwm/WCL/WCL.hpp"
++#endif
+ 
+ uint16_t ItlIwm::
+ iwm_scan_rx_chain(struct iwm_softc *sc)
+@@ -173,12 +176,23 @@
+          c++) {
+         if (c->ic_flags == 0)
+             continue;
++#ifdef AIRPORT_WCL
++        if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
++                ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
++                ieee80211_chan2ieee(ic, c)))
++            continue;
++#endif
+         
+         chan->channel_num = htole16(ieee80211_mhz2ieee(c->ic_freq, 0));
+         chan->iter_count = htole16(1);
+         chan->iter_interval = 0;
+         chan->flags = htole32(IWM_UNIFIED_SCAN_CHANNEL_PARTIAL);
++#ifdef AIRPORT_WCL
++        if (AirportWCL::probeChannel(n_ssids != 0,
++                c->ic_flags & IEEE80211_CHAN_PASSIVE, c->ic_flags & IEEE80211_CHAN_DFS))
++#else
+         if (n_ssids != 0 && !bgscan)
++#endif
+             chan->flags |= htole32(1 << 1); /* select SSID 0 */
+         chan++;
+         nchan++;
+@@ -201,11 +215,22 @@
+          c++) {
+         if (c->ic_flags == 0)
+             continue;
++#ifdef AIRPORT_WCL
++        if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
++                ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
++                ieee80211_chan2ieee(ic, c)))
++            continue;
++#endif
+         
+         chan->channel_num = ieee80211_mhz2ieee(c->ic_freq, 0);
+         chan->iter_count = 1;
+         chan->iter_interval = htole16(0);
++#ifdef AIRPORT_WCL
++        if (AirportWCL::probeChannel(n_ssids != 0,
++                c->ic_flags & IEEE80211_CHAN_PASSIVE, c->ic_flags & IEEE80211_CHAN_DFS))
++#else
+         if (n_ssids != 0 && !bgscan)
++#endif
+             chan->flags = htole32(1 << 0); /* select SSID 0 */
+         chan++;
+         nchan++;
+@@ -338,6 +363,18 @@
+ iwm_lmac_scan(struct iwm_softc *sc, int bgscan)
+ {
+     struct ieee80211com *ic = &sc->sc_ic;
++    int scanSSIDLength = ic->ic_des_esslen;
++    const uint8_t *scanSSID = ic->ic_des_essid;
++    bool scanActive = scanSSIDLength != 0;
++#ifdef AIRPORT_WCL
++    scanActive = AirportWCL::scanUsesProbes(ic->ic_wcl_scan_requested,
++        ic->ic_wcl_scan_active);
++    if (ic->ic_wcl_scan_requested) {
++        scanSSIDLength = ic->ic_wcl_scan_ssid_length;
++        scanSSID = ic->ic_wcl_scan_ssid;
++    }
++#endif
++
+     struct iwm_host_cmd hcmd = {
+         .id = IWM_SCAN_OFFLOAD_REQUEST_CMD,
+         .len = { 0, },
+@@ -348,6 +385,10 @@
+     struct iwm_scan_probe_req_v1 *preq;
+     size_t req_len;
+     int err, async = bgscan;
++#ifdef AIRPORT_WCL
++    const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
++        isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_FRAGMENTED_SCAN));
++#endif
+     
+     req_len = sizeof(struct iwm_scan_req_lmac) +
+     (sizeof(struct iwm_scan_channel_cfg_lmac) *
+@@ -364,10 +405,12 @@
+     hcmd.flags |= async ? IWM_CMD_ASYNC : 0;
+     
+     /* These timings correspond to iwlwifi's UNASSOC scan. */
++    uint8_t passiveDwell = 110;
++    uint8_t extendedDwell = 90;
+     req->active_dwell = 10;
+-    req->passive_dwell = 110;
++    req->passive_dwell = passiveDwell;
+     req->fragmented_dwell = 44;
+-    req->extended_dwell = 90;
++    req->extended_dwell = extendedDwell;
+     if (bgscan) {
+         req->max_out_time = htole32(120);
+         req->suspend_time = htole32(120);
+@@ -375,6 +418,10 @@
+         req->max_out_time = htole32(0);
+         req->suspend_time = htole32(0);
+     }
++#ifdef AIRPORT_WCL
++    req->max_out_time = htole32(timing.maxOutTU);
++    req->suspend_time = htole32(timing.suspendTU);
++#endif
+     req->scan_prio = htole32(IWM_SCAN_PRIORITY_HIGH);
+     req->rx_chain_select = iwm_scan_rx_chain(sc);
+     req->iter_num = htole32(1);
+@@ -383,9 +430,17 @@
+     req->scan_flags = htole32(IWM_LMAC_SCAN_FLAG_PASS_ALL |
+                               IWM_LMAC_SCAN_FLAG_ITER_COMPLETE |
+                               IWM_LMAC_SCAN_FLAG_EXTENDED_DWELL);
+-    if (ic->ic_des_esslen == 0)
++#ifdef AIRPORT_WCL
++    if (timing.fragmented) {
++        req->scan_flags |= htole32(IWM_LMAC_SCAN_FLAG_FRAGMENTED);
++        req->scan_flags &= ~htole32(IWM_LMAC_SCAN_FLAG_EXTENDED_DWELL);
++    }
++    if (scanActive && scanSSIDLength == 0)
++        req->scan_flags &= ~htole32(IWM_LMAC_SCAN_FLAG_EXTENDED_DWELL);
++#endif
++    if (!scanActive)
+         req->scan_flags |= htole32(IWM_LMAC_SCAN_FLAG_PASSIVE);
+-    else
++    else if (scanSSIDLength != 0)
+         req->scan_flags |=
+         htole32(IWM_LMAC_SCAN_FLAG_PRE_CONNECTION);
+     if (isset(sc->sc_enabled_capa,
+@@ -414,17 +469,17 @@
+     iwm_scan_rate_n_flags(sc, IEEE80211_CHAN_5GHZ, 1/*XXX*/);
+     req->tx_cmd[1].sta_id = IWM_AUX_STA_ID;
+     
+-    /* Check if we're doing an active directed scan. */
+-    if (ic->ic_des_esslen != 0) {
++    /* An empty SSID in an active request is a wildcard probe. */
++    if (scanActive) {
+         req->direct_scan[0].id = IEEE80211_ELEMID_SSID;
+-        req->direct_scan[0].len = ic->ic_des_esslen;
+-        memcpy(req->direct_scan[0].ssid, ic->ic_des_essid,
+-               ic->ic_des_esslen);
++        req->direct_scan[0].len = scanSSIDLength;
++        memcpy(req->direct_scan[0].ssid, scanSSID,
++               scanSSIDLength);
+     }
+     
+     req->n_channels = iwm_lmac_scan_fill_channels(sc,
+                                                   (struct iwm_scan_channel_cfg_lmac *)req->data,
+-                                                  ic->ic_des_esslen != 0, bgscan);
++                                                  scanActive, bgscan);
+     
+     preq = (struct iwm_scan_probe_req_v1 *)(req->data +
+                                             (sizeof(struct iwm_scan_channel_cfg_lmac) *
+@@ -582,6 +637,18 @@
+ {
+     XYLog("%s\n", __FUNCTION__);
+     struct ieee80211com *ic = &sc->sc_ic;
++    int scanSSIDLength = ic->ic_des_esslen;
++    const uint8_t *scanSSID = ic->ic_des_essid;
++    bool scanActive = scanSSIDLength != 0;
++#ifdef AIRPORT_WCL
++    scanActive = AirportWCL::scanUsesProbes(ic->ic_wcl_scan_requested,
++        ic->ic_wcl_scan_active);
++    if (ic->ic_wcl_scan_requested) {
++        scanSSIDLength = ic->ic_wcl_scan_ssid_length;
++        scanSSID = ic->ic_wcl_scan_ssid;
++    }
++#endif
++
+     struct iwm_host_cmd hcmd = {
+         .id = iwm_cmd_id(IWM_SCAN_REQ_UMAC, IWM_LONG_GROUP, 0),
+         .len = { 0, },
+@@ -595,6 +662,10 @@
+     struct iwm_scan_umac_chan_param *chanparam;
+     size_t req_len;
+     int err, async = bgscan;
++#ifdef AIRPORT_WCL
++    const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
++        isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_FRAGMENTED_SCAN));
++#endif
+     
+     req_len = iwm_umac_scan_size(sc);
+     if ((req_len < IWM_SCAN_REQ_UMAC_SIZE_V1 +
+@@ -610,13 +681,15 @@
+     hcmd.data[0] = (void *)req;
+     hcmd.flags |= async ? IWM_CMD_ASYNC : 0;
+     
++    uint8_t umacPassiveDwell = 110;
++    uint8_t umacExtendedDwell = 90;
+     if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_ADAPTIVE_DWELL)) {
+         req->v7.adwell_default_n_aps_social =
+         IWM_SCAN_ADWELL_DEFAULT_N_APS_SOCIAL;
+         req->v7.adwell_default_n_aps =
+         IWM_SCAN_ADWELL_DEFAULT_LB_N_APS;
+         
+-        if (ic->ic_des_esslen != 0)
++        if (scanSSIDLength != 0)
+             req->v7.adwell_max_budget =
+             htole16(IWM_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN);
+         else
+@@ -630,34 +703,40 @@
+         if (isset(sc->sc_ucode_api,
+                   IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2)) {
+             req->v8.active_dwell[IWM_SCAN_LB_LMAC_IDX] = 10;
+-            req->v8.passive_dwell[IWM_SCAN_LB_LMAC_IDX] = 110;
++            req->v8.passive_dwell[IWM_SCAN_LB_LMAC_IDX] = umacPassiveDwell;
+         } else {
+             req->v7.active_dwell = 10;
+-            req->v7.passive_dwell = 110;
++            req->v7.passive_dwell = umacPassiveDwell;
+             req->v7.fragmented_dwell = 44;
+         }
+     } else {
+         /* These timings correspond to iwlwifi's UNASSOC scan. */
+         req->v1.active_dwell = 10;
+-        req->v1.passive_dwell = 110;
++        req->v1.passive_dwell = umacPassiveDwell;
+         req->v1.fragmented_dwell = 44;
+-        req->v1.extended_dwell = 90;
++        req->v1.extended_dwell = umacExtendedDwell;
+ 
+         req->v1.scan_priority = htole32(IWM_SCAN_PRIORITY_HIGH);
+     }
+     
+     if (bgscan) {
++#ifdef AIRPORT_WCL
++        const uint32_t timeout = htole32(timing.suspendTU);
++        const uint32_t maxOut = htole32(timing.maxOutTU);
++#else
+         const uint32_t timeout = htole32(120);
++        const uint32_t maxOut = timeout;
++#endif
+         if (isset(sc->sc_ucode_api,
+                   IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2)) {
+-            req->v8.max_out_time[IWM_SCAN_LB_LMAC_IDX] = timeout;
++            req->v8.max_out_time[IWM_SCAN_LB_LMAC_IDX] = maxOut;
+             req->v8.suspend_time[IWM_SCAN_LB_LMAC_IDX] = timeout;
+         } else if (isset(sc->sc_ucode_api,
+                          IWM_UCODE_TLV_API_ADAPTIVE_DWELL)) {
+-            req->v7.max_out_time[IWM_SCAN_LB_LMAC_IDX] = timeout;
++            req->v7.max_out_time[IWM_SCAN_LB_LMAC_IDX] = maxOut;
+             req->v7.suspend_time[IWM_SCAN_LB_LMAC_IDX] = timeout;
+         } else {
+-            req->v1.max_out_time = timeout;
++            req->v1.max_out_time = maxOut;
+             req->v1.suspend_time = timeout;
+         }
+     }
+@@ -668,7 +747,7 @@
+     chanparam = iwm_get_scan_req_umac_chan_param(sc, req);
+     chanparam->count = iwm_umac_scan_fill_channels(sc,
+                                                    (struct iwm_scan_channel_cfg_umac *)cmd_data,
+-                                                   ic->ic_des_esslen != 0, bgscan);
++                                                   scanActive, bgscan);
+     chanparam->flags = 0;
+     
+     tail_data = (uint8_t*)cmd_data + sizeof(struct iwm_scan_channel_cfg_umac) *
+@@ -684,21 +763,21 @@
+         IWM_UMAC_SCAN_GEN_FLAGS2_ALLOW_CHNL_REORDER;
+     }
+     
+-    /* Check if we're doing an active directed scan. */
+-    if (ic->ic_des_esslen != 0) {
++    /* An empty SSID in an active request is a wildcard probe. */
++    if (scanActive) {
+         if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
+             tail->direct_scan[0].id = IEEE80211_ELEMID_SSID;
+-            tail->direct_scan[0].len = ic->ic_des_esslen;
+-            memcpy(tail->direct_scan[0].ssid, ic->ic_des_essid,
+-                   ic->ic_des_esslen);
++            tail->direct_scan[0].len = scanSSIDLength;
++            memcpy(tail->direct_scan[0].ssid, scanSSID,
++                   scanSSIDLength);
+         } else {
+             tailv1->direct_scan[0].id = IEEE80211_ELEMID_SSID;
+-            tailv1->direct_scan[0].len = ic->ic_des_esslen;
+-            memcpy(tailv1->direct_scan[0].ssid, ic->ic_des_essid,
+-                   ic->ic_des_esslen);
++            tailv1->direct_scan[0].len = scanSSIDLength;
++            memcpy(tailv1->direct_scan[0].ssid, scanSSID,
++                   scanSSIDLength);
+         }
+-        req->general_flags |=
+-        htole32(IWM_UMAC_SCAN_GEN_FLAGS_PRE_CONNECT);
++        if (scanSSIDLength != 0)
++            req->general_flags |= htole32(IWM_UMAC_SCAN_GEN_FLAGS_PRE_CONNECT);
+     } else
+         req->general_flags |= htole32(IWM_UMAC_SCAN_GEN_FLAGS_PASSIVE);
+     
+@@ -717,6 +796,15 @@
+         htole32(IWM_UMAC_SCAN_GEN_FLAGS_EXTENDED_DWELL);
+     }
+     
++#ifdef AIRPORT_WCL
++    if (timing.fragmented) {
++        req->general_flags &= ~htole16(IWM_UMAC_SCAN_GEN_FLAGS_EXTENDED_DWELL);
++        req->general_flags |= htole16(IWM_UMAC_SCAN_GEN_FLAGS_FRAGMENTED);
++        if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2))
++            req->v8.num_of_fragments[IWM_SCAN_LB_LMAC_IDX] = 3;
++    }
++#endif
++
+     if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_SCAN_EXT_CHAN_VER))
+         err = iwm_fill_probe_req(sc, &tail->preq);
+     else
+@@ -730,7 +818,23 @@
+     tail->schedule[0].interval = 0;
+     tail->schedule[0].iter_count = 1;
+     
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    XYLog("%s: scan diag: UMAC channels=%u capability=%u active=%d bgscan=%d firmware=%s\n",
++          DEVNAME(sc), chanparam->count, sc->sc_capa_n_scan_channels,
++          scanActive ? 1 : 0, bgscan, sc->sc_fwver);
++
++    struct iwm_scan_channel_cfg_umac *diag_chan =
++        (struct iwm_scan_channel_cfg_umac *)cmd_data;
++    for (uint8_t diag_i = 0; diag_i < chanparam->count; diag_i++) {
++        XYLog("%s: scan diag: channel[%u]=%u\n",
++              DEVNAME(sc), diag_i, diag_chan[diag_i].channel_num);
++    }
++#endif
++
+     err = iwm_send_cmd(sc, &hcmd);
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    XYLog("%s: scan diag: iwm_send_cmd result=%d\n", DEVNAME(sc), err);
++#endif
+     ::free(req);
+     return err;
+ }
+@@ -862,6 +966,11 @@
+ {
+     XYLog("%s\n", __FUNCTION__);
+     struct ieee80211com *ic = &sc->sc_ic;
++    XYLog("WCLSCAN state: point=iwm_scan flags=0x%x scanning=%d bgscan=%d requested=%d\n",
++          unsigned(sc->sc_flags),
++          (sc->sc_flags & IWM_FLAG_SCANNING) ? 1 : 0,
++          (sc->sc_flags & IWM_FLAG_BGSCAN) ? 1 : 0,
++          ic->ic_wcl_scan_requested ? 1 : 0);
+     struct _ifnet *ifp = IC2IFP(ic);
+     int err;
+     
+--- a/itlwm/hal_iwm/fw.cpp
++++ b/itlwm/hal_iwm/fw.cpp
+@@ -614,6 +614,16 @@
+     _KASSERT(err == 0);
+     
+ parse_out:
++#ifdef ITLWM_SCAN_DIAG_VERBOSE
++    if (err == 0) {
++        XYLog("%s: scan diag: firmware=%s scan_channels=%u UMAC_SCAN=%d\n",
++              DEVNAME(sc), sc->sc_fwver,
++              sc->sc_capa_n_scan_channels,
++              isset(sc->sc_enabled_capa,
++                    IWM_UCODE_TLV_CAPA_UMAC_SCAN) ? 1 : 0);
++    }
++#endif
++
+     if (err) {
+         XYLog("%s: firmware parse error %d, "
+               "section type %d\n", DEVNAME(sc), err, tlv_type);

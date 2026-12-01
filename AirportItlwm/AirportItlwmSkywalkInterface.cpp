@@ -943,6 +943,7 @@ IOReturn AirportItlwmSkywalkInterface::
 setSCAN_REQ(struct apple80211_scan_data *sd)
 {
     struct ieee80211com *ic = fHalService->get80211Controller();
+    XYLog("%s diag: request type=%u state=%d nodes=%u wrapping=%d cursor=%p\n", __FUNCTION__, sd->scan_type, ic->ic_state, (unsigned int)ic->ic_nnodes, fScanResultWrapping, fNextNodeToSend);
 #if 0
     XYLog("%s Type: %u BSS Type: %u PHY Mode: %u Dwell time: %u Rest time: %u Num channels: %u SSID: %s BSSID: %s\n",
           __FUNCTION__,
@@ -955,10 +956,20 @@ setSCAN_REQ(struct apple80211_scan_data *sd)
           sd->ssid,
           ether_sprintf(sd->bssid.octet));
 #endif
-    if (fScanResultWrapping)
+#ifdef AIRPORT_WCL
+    if (scanPending && !recoverStaleWCLScan(ic)) {
+        XYLog("%s diag: REJECT wcl scanPending=1\n", __FUNCTION__);
+        return kIOReturnBusy;
+    }
+#endif
+    if (fScanResultWrapping) {
+        XYLog("%s diag: REJECT wrapping=1\n", __FUNCTION__);
         return 22;
-    if (ic->ic_state <= IEEE80211_S_INIT)
+    }
+    if (ic->ic_state <= IEEE80211_S_INIT) {
+        XYLog("%s diag: REJECT state=%d\n", __FUNCTION__, ic->ic_state);
         return 22;
+    }
     if (sd->scan_type == APPLE80211_SCAN_TYPE_FAST || sd->scan_type == APPLE80211_SCAN_TYPE_PASSIVE) {
         if (scanSource) {
             scanSource->setTimeoutMS(100);
@@ -987,9 +998,9 @@ static int convertNodeToScanResult(ItlHalService *fHalService, struct ieee80211_
         result->asr_ie_len = 0;
     }
     result->asr_beacon_int = fNextNodeToSend->ni_intval;
-    for (int i = 0; i < result->asr_nrates; i++ )
+    result->asr_nrates = MIN(fNextNodeToSend->ni_rates.rs_nrates, APPLE80211_MAX_RATES);
+    for (int i = 0; i < result->asr_nrates; i++)
         result->asr_rates[i] = fNextNodeToSend->ni_rates.rs_rates[i];
-    result->asr_nrates = fNextNodeToSend->ni_rates.rs_nrates;
     result->asr_age = (uint32_t)(airport_up_time() - fNextNodeToSend->ni_age_ts);
     result->asr_cap = fNextNodeToSend->ni_capinfo;
     result->asr_channel.version = APPLE80211_VERSION;
@@ -1025,6 +1036,7 @@ getCOLOCATED_NETWORK_SCOPE_ID(apple80211_colocated_network_scope_id *as)
 IOReturn AirportItlwmSkywalkInterface::
 getSCAN_RESULT(struct apple80211_scan_result *sr)
 {
+    XYLog("%s diag: enter nodes=%u wrapping=%d cursor=%p\n", __FUNCTION__, (unsigned int)fHalService->get80211Controller()->ic_nnodes, fScanResultWrapping, fNextNodeToSend);
     if (fNextNodeToSend == NULL) {
         if (fScanResultWrapping) {
             fScanResultWrapping = false;
@@ -1038,10 +1050,18 @@ getSCAN_RESULT(struct apple80211_scan_result *sr)
     }
 //    XYLog("%s ni_bssid=%s ni_essid=%s channel=%d flags=%d asr_cap=%d asr_nrates=%d asr_ssid_len=%d asr_ie_len=%d asr_rssi=%d\n", __FUNCTION__, ether_sprintf(fNextNodeToSend->ni_bssid), fNextNodeToSend->ni_essid, ieee80211_chan2ieee(ic, fNextNodeToSend->ni_chan), ieeeChanFlag2apple(fNextNodeToSend->ni_chan->ic_flags, -1), fNextNodeToSend->ni_capinfo, fNextNodeToSend->ni_rates.rs_nrates, fNextNodeToSend->ni_esslen, fNextNodeToSend->ni_rsnie_tlv == NULL ? 0 : fNextNodeToSend->ni_rsnie_tlv_len, fNextNodeToSend->ni_rssi);
     convertNodeToScanResult(fHalService, fNextNodeToSend, sr);
+    XYLog("%s diag: AP ssid=%.*s bssid=%s rssi=%d channel=%u rates=%u\n",
+          __FUNCTION__, (int)fNextNodeToSend->ni_esslen,
+          fNextNodeToSend->ni_essid,
+          ether_sprintf(fNextNodeToSend->ni_bssid),
+          fNextNodeToSend->ni_rssi,
+          sr->asr_channel.channel, sr->asr_nrates);
     
-    fNextNodeToSend = RB_NEXT(ieee80211_tree, &HalService->get80211Controller()->ic_tree, fNextNodeToSend);
-    if (fNextNodeToSend == NULL)
+    fNextNodeToSend = RB_NEXT(ieee80211_tree, &fHalService->get80211Controller()->ic_tree, fNextNodeToSend);
+    if (fNextNodeToSend == NULL) {
         fScanResultWrapping = true;
+        XYLog("%s diag: last AP delivered; wrapping=1\n", __FUNCTION__);
+    }
 
     return kIOReturnSuccess;
 }

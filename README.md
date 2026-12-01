@@ -1,101 +1,94 @@
-## 该项目目的仅为为各路开发者提供macOS Sequoia和Tahoe的原生WCL接口，截至目前我的目的已达到，请用户转至此项目的下游项目，如ForbiddenItlwm以获得持续更新。
+# AirportItlwm for macOS 15.7 (Sequoia)
 
-## 高三生活忙碌，我将会把精力投入下一个项目的奠基和开创
+A community-maintained, stability-hardened build of **AirportItlwm** (based on `itlwm 2.4.0-alpha`) targeting **macOS 15.7 Sequoia (`24G222`)**, with native macOS Wi-Fi menu bar scanning, connection, 5GHz reliability, CMD ring leak/stall protection, and Intel Wireless-AC 8265 Bluetooth coexistence fixes.
 
-## 未来见
+> [!CAUTION]
+> **CRITICAL: Revert OCLP / OCLP-Mod Modern Wireless Root Patches BEFORE Installing!**
+>
+> If you previously applied **OpenCore Legacy Patcher (OCLP / OCLP-Mod) Modern Wireless Root Patches**, you **MUST revert them first** (via OCLP → *Post-Install Root Patch* → *Revert Root Patches*) and reboot.
+>
+> The OCLP Modern Wireless patch replaces userspace `IO80211.framework` with `IO80211Old.dylib` (which hardcodes `IOC_SCAN_RESULT` `req_len = 1164 B`), whereas native macOS 15.7 `IO80211Family` strictly requires `2264 B` (`0x8d8`) and rejects mismatched requests with `EINVAL (22)`. Leaving `IO80211Old.dylib` installed will result in an **empty Wi-Fi list** even though the kext is working properly.
 
-## The purpose of this project is only to provide the native WCL interface of macOS Sequoia and Tahoe for developers. So far, my purpose has been achieved. Please transfer users to the downstream projects of this project, such as ForbiddenItlwm, to get continuous updates.
+---
 
-## The senior year of high school is busy, and I will devote my energy to laying the foundation and creation of the next project.
+## Verified Environment
 
-## See you in the future
-----
+- **OS**: macOS 15.7 Sequoia (`24G222`, Darwin 24, x86_64)
+- **Tested Machine**: Xiaomi Mi Notebook Pro 15.6" (`TM1701` / `Timi TM1701`, 8th Gen Intel Core)
+- **Hardware**: Intel Wireless-AC 8265 (and compatible `iwm` family adapters)
+- **Baseline**: `itlwm 2.4.0-alpha` (see `patches/` for full unified diffs against upstream `itlwm`)
+- **Binary SHA-256 (`AirportItlwm.kext/Contents/MacOS/AirportItlwm`)**:
+  ```
+  338e82758a3eda76e33e4e1b052ed47301ca104d2085bcfa5b33388f8b31467f
+  ```
 
+---
 
-[![Version](https://img.shields.io/github/v/tag/laobamac/itlwm?style=flat&label=Downloads)](https://github.com/laobamac/itlwm/releases)
-# itlwm
+## Core Fixes Included (10 Items)
 
-**An Intel Wi-Fi Adapter Kernel Extension for macOS, based on the OpenBSD Project.**
+1. **`IFF_RUNNING` State Synchronization** (`AirportItlwmV2.cpp`): Synchronizes BSD interface `IFF_RUNNING` flag in `enableAdapter()`, `setPOWER()`, and `disableAdapter()`, ensuring `airportd` recognizes the interface as active (`flags=8863`).
+2. **`asr_nrates` Scan Result Rate Array Fix** (`AirportItlwmSkywalkInterface.cpp`): Fixes missing rate array population in `convertNodeToScanResult()` and prevents `setSCAN_REQ()` from clobbering the WCL `scanSource`.
+3. **Immediate WCL Scan Abort & 8000ms Watchdog** (`WCL.cpp`, `ItlDriverController.hpp`, `ItlIwm.hpp/cpp`): Exposes `ItlIwm::abortScan()`, aborts in-flight hardware scans immediately in `beginWCLScan()` and `setWCL_SCAN_ABORT()`, and tightens the WCL scan watchdog timeout to `8000ms` so scans complete well within `airportd`'s 10s `-3905` timeout.
+4. **Stale `IWM_SCAN_OFFLOAD_ABORTED` Filtering** (`rx.cpp`): Tracks `fScanAbortPending` to ignore stale aborted-scan completion notifications from firmware so they cannot prematurely terminate a newly started WCL scan.
+5. **WCL Scan State Leak Fix (`kIOReturnBusy` Lockup)** (`WCL.cpp`, `ItlIwm.cpp`): Properly clears `IEEE80211_F_BGSCAN` and scan state on timeout/abort in `finishWCLScan()`, `stopWCL()`, `setWCL_SCAN_ABORT()`, and `ItlIwm::abortScan()`, preventing permanent `kIOReturnBusy (-536870187)` lockups.
+6. **10s Monotonic Clock Stale-Scan Self-Recovery** (`WCL.cpp`, `AirportItlwmSkywalkInterface.hpp`): Adds `recoverStaleWCLScan()` backed by `clock_get_uptime()` to automatically abort and reset any scan stuck for >10s before returning `kIOReturnBusy`.
+7. **5GHz Passive Dwell `110 / 90 TU` Restoration** (`scan.cpp`): Restores `passive_dwell = 110 TU` and `extended_dwell = 90 TU` (from `60 TU`), eliminating missed 5GHz passive beacons (102.4ms beacon interval).
+8. **`rx.cpp` Cross-Packet `handled` Pollution Fix** (`rx.cpp`): Resets `handled = 1` at the top of the RX loop and ensures host command queue responses always invoke `iwm_cmd_done()`, eliminating CMD ring slot leaks.
+9. **CMD Ring Zombie Slot Reclamation & Sync Timeout Cleanup** (`phy.cpp`): Automatically reclaims orphaned `commandPending && !commandWaiting` wrap-around slots in `iwm_send_cmd()`, cleans up synchronous command timeouts before returning, and rate-limits `ENOSPC` warnings.
+10. **Intel Wireless-AC 8265 BT Coex Plan A** (`utils.cpp`, `coex.cpp`, `mac80211.cpp`): Applies the verified AC 8265 Bluetooth coexistence patch (uses 2.4GHz SISO to share antenna time cleanly with Bluetooth; 5GHz throughput is unaffected).
 
-## Documentation
+*(Verbose per-beacon/per-channel diagnostic logs are gated behind `#ifdef ITLWM_SCAN_DIAG_VERBOSE` and disabled in this Release build, while low-frequency error and self-recovery logs remain active.)*
 
-We highly recommend exploring our documentation before using this Kernel Extension:
+---
 
-- [Intro](https://OpenIntelWireless.github.io/itlwm)
-- [Compatibility](https://openintelwireless.github.io/itlwm/Compat)
-- [FAQ](https://openintelwireless.github.io/itlwm/FAQ)
+## Installation (OpenCore)
 
-## AirportItlwm on macOS Sequoia
+1. **Back up your EFI** before making any changes.
+2. **Revert OCLP Modern Wireless Root Patches** if previously installed, and reboot.
+3. Extract `AirportItlwm-Sequoia-15.7-Release.zip` and copy `AirportItlwm.kext` into `EFI/OC/Kexts/`.
+4. Add `AirportItlwm.kext` to `Kernel -> Add` in your `config.plist`:
+   ```xml
+   <dict>
+       <key>Arch</key>
+       <string>x86_64</string>
+       <key>BundlePath</key>
+       <string>AirportItlwm.kext</string>
+       <key>Comment</key>
+       <string>AirportItlwm for macOS 15.7 Sequoia</string>
+       <key>Enabled</key>
+       <true/>
+       <key>ExecutablePath</key>
+       <string>Contents/MacOS/AirportItlwm</string>
+       <key>MaxKernel</key>
+       <string></string>
+       <key>MinKernel</key>
+       <string>24.0.0</string>
+       <key>PlistPath</key>
+       <string>Contents/Info.plist</string>
+   </dict>
+   ```
+   *(Disable `itlwm.kext` if present; do not load both `itlwm.kext` and `AirportItlwm.kext` simultaneously.)*
+5. Reboot and connect via the native macOS Wi-Fi menu bar.
 
-The `AirportItlwm-Sequoia` target supports macOS Sequoia 15.2 and later on x86_64
-through the native Wi-Fi interface. It has been tested on macOS 15.8 (24H23).
-Sequoia and Tahoe use separate ABI headers and build products.
+---
 
-With the same MacKernelSDK checkout described below:
+## Known Behavior
 
-```sh
-xcodebuild -project itlwm.xcodeproj -scheme AirportItlwm-Sequoia \
-  -configuration Release ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO build
-```
+- When opening the Wi-Fi menu bar for the first time after boot or wake, the nearby network list may take **~1–2 seconds** to populate while the initial dual-band scan completes.
 
-Use this kext only on Darwin 24.2.0–24.99.99. Keep the Tahoe kext restricted to
-Darwin 25.x when both systems share an OpenCore configuration. HE remains opt-in
-with `itlwm_he=1`, and the Tahoe feature limitations below also apply to Sequoia.
+---
 
-## AirportItlwm on macOS 26
+## License & Acknowledgments
 
+- Licensed under the **GNU General Public License v2.0** (see [`LICENSE`](LICENSE)).
+- Based on the `2.4.0-alpha` Sequoia fork [laobamac / itlwm](https://github.com/laobamac/itlwm) by **laobamac** — special thanks for the foundational macOS Sequoia adaptation work.
+- Built upon the upstream [OpenIntelWireless / itlwm](https://github.com/OpenIntelWireless/itlwm) project by **zxystd** and all OpenIntelWireless contributors.
 
+---
 
+## Disclaimer
 
-This fork supports macOS Tahoe 26.x (x86_64) through the native Wi-Fi interface,
-including scanning, connecting, network switching, and private Wi-Fi addresses.
-
-- **Wi-Fi 6 (802.11ax / HE) is disabled by default.**
-  Add `itlwm_he=1` to enable it on supported adapters.
-- WPA2-Personal and WPA2/WPA3 transition networks with optional PMF are supported.
-  WPA3-only, mandatory PMF, AWDL / AirDrop, and MLO are not supported.
-- Device support follows the upstream hardware table; Tahoe compatibility still
-  requires validation on each adapter.
-
-Download Sequoia or Tahoe **Release** and **Debug** builds from [this fork's Releases](https://github.com/laobamac/itlwm/releases).
-CI builds both systems and updates the alpha release after all builds pass on `main`.
-
-To build locally, install Xcode and Python 3, and check out MacKernelSDK commit
-`3f750085caa17ec3a7880f11c11bf4f48cd6a164` in `MacKernelSDK/`:
-
-```sh
-xcodebuild -project itlwm.xcodeproj -scheme AirportItlwm-Tahoe \
-  -configuration Release ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO build
-```
-
-## Questions and Issues
-
-Check out our [FAQ Page](https://openintelwireless.github.io/itlwm/FAQ) for more info.
-
-If you have other questions or feedback, feel free to [![Join the chat at https://gitter.im/OpenIntelWireless/itlwm](https://badges.gitter.im/OpenIntelWireless/itlwm.svg)](https://gitter.im/OpenIntelWireless/itlwm?utm_source=badge&utm_medium=badge&utm_campaign=pr-badge&utm_content=badge).
-
-We only accept bug reports in GitHub Issues, before opening an issue, you're recommended to reconfirm it with us on [Gitter](https://gitter.im/OpenIntelWireless/itlwm); once it's confirmed, please use the provided issue template.
-
-## Credits
-
-- [Acidanthera](https://github.com/acidanthera) for [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK)
-- [Apple](https://www.apple.com) for [macOS](https://www.apple.com/macos)
-- [AppleIntelWiFi](https://github.com/AppleIntelWiFi) for [Black80211-Catalina](https://github.com/AppleIntelWiFi/Black80211-Catalina)
-- [ErrorErrorError](https://github.com/ErrorErrorError) for UserClient bug fixes
-- [Intel](https://www.intel.com) for [Wireless Adapter Firmwares](https://www.intel.com/content/www/us/en/support/articles/000005511/network-and-io/wireless.html) and [iwlwifi](https://wireless.wiki.kernel.org/en/users/drivers/iwlwifi)
-- [Linux](https://www.kernel.org) for [iwlwifi](https://wireless.wiki.kernel.org/en/users/drivers/iwlwifi)
-- [mercurysquad](https://github.com/mercurysquad) for [Voodoo80211](https://github.com/mercurysquad/Voodoo80211)
-- [OpenBSD](https://openbsd.org) for [net80211, iwn, iwm, and iwx](https://github.com/openbsd/src)
-- [pigworlds](https://github.com/OpenIntelWireless/itlwm/commits?author=pigworlds) for DVM devices support, MIRA bug fixes, and Tx aggregation for MVM Gen 1 devices
-- [rpeshkov](https://github.com/rpeshkov) for [black80211](https://github.com/rpeshkov/black80211)
-- [usr-sse2](https://github.com/usr-sse2) for implementing the usage of Apple RSN Supplicant and bug fixes
-- [zxystd](https://github.com/zxystd) for developing [itlwm](https://github.com/OpenIntelWireless/itlwm)
-
-## Acknowledgements
-
-- [@penghubingzhou](https://github.com/startpenghubingzhou)
-- [@Bat.bat](https://github.com/williambj1)
-- [@iStarForever](https://github.com/XStar-Dev)
-- [@stevezhengshiqi](https://github.com/stevezhengshiqi)
-- [@DogAndPot](https://github.com/DogAndPot) for providing resources and help for system configuration
-- [@Daliansky](https://github.com/Daliansky) for providing Wi-Fi cards
+- This project is provided **"AS IS"**, without warranty of any kind, express or implied, for educational, research, and personal testing purposes only.
+- It has only been verified on the specific hardware and macOS version listed above and is **not guaranteed** to work on all devices, wireless cards, or future macOS updates.
+- Modifying EFI partitions, OpenCore configurations, or loading third-party kernel extensions (`.kext`) carries inherent risks, including kernel panics, boot failures, or data loss. **Always back up your EFI and important data beforehand.** You assume full responsibility for any consequences arising from the use of this software.
+- This is an independent community effort and is not affiliated with, endorsed by, or sponsored by Apple Inc. or Intel Corporation.

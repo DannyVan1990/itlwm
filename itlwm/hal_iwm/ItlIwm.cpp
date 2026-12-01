@@ -175,6 +175,37 @@ clearScanningFlags()
 {
     com.sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
 }
+bool ItlIwm::isScanning()
+{
+    return (com.sc_flags & IWM_FLAG_SCANNING) != 0;
+}
+
+int ItlIwm::abortScan()
+{
+    struct iwm_softc *sc = &com;
+    if ((sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)) == 0) {
+        sc->sc_ic.ic_flags &= ~IEEE80211_F_BGSCAN;
+        return 0;
+    }
+    if (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)) {
+        sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+        sc->sc_ic.ic_flags &= ~IEEE80211_F_BGSCAN;
+        fScanAbortPending = false;
+        return ENXIO;
+    }
+    bool wasBgscan = (sc->sc_flags & IWM_FLAG_BGSCAN) != 0;
+    sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+    if (wasBgscan)
+        sc->sc_ic.ic_flags &= ~IEEE80211_F_BGSCAN;
+    fScanAbortPending = true;
+    int err = iwm_scan_abort(sc);
+    sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+    if (err)
+        fScanAbortPending = false;
+    XYLog("%s: abortScan err=%d wasBgscan=%d flags=0x%x\n",
+          DEVNAME(sc), err, wasBgscan ? 1 : 0, unsigned(sc->sc_flags));
+    return err;
+}
 
 IOReturn ItlIwm::
 setMulticastList(IOEthernetAddress *addr, int count)

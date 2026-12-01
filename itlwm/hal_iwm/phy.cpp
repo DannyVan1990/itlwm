@@ -512,8 +512,40 @@ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
     hcmd->resp_pkt = nullptr;
     if (dmaDetaching || !ring->desc || (sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR)))
         return ENXIO;
-    if (ring->queued >= IWM_TX_RING_COUNT - 1 || ring->data[idx].commandPending || ring->data[idx].commandWaiting)
+    if (ring->data[idx].commandPending && !ring->data[idx].commandWaiting && ring->queued < IWM_TX_RING_COUNT - 1) {
+        static uint32_t reclaimLogCount = 0;
+        uint32_t count = ++reclaimLogCount;
+        if (count <= 10 || (count & 63) == 0) {
+            XYLog("%s: iwm_send_cmd: reclaimed stale slot #%u idx=%d queued=%d\n",
+                  DEVNAME(sc), count, idx, ring->queued);
+        }
+        if (ring->data[idx].m != NULL) {
+            mbuf_t stale_m = ring->data[idx].m;
+            ring->data[idx].m = NULL;
+            mbuf_freem(stale_m);
+        }
+        if (sc->sc_cmd_resp_pkt[idx] != NULL) {
+            ::free(sc->sc_cmd_resp_pkt[idx]);
+            sc->sc_cmd_resp_pkt[idx] = NULL;
+            sc->sc_cmd_resp_len[idx] = 0;
+        }
+        ring->data[idx].commandPending = false;
+        if (ring->queued > 0 && --ring->queued == 0) {
+            if (sc->sc_device_family == IWM_DEVICE_FAMILY_7000)
+                iwm_nic_unlock(sc);
+        }
+    }
+    if (ring->queued >= IWM_TX_RING_COUNT - 1 || ring->data[idx].commandPending || ring->data[idx].commandWaiting) {
+        static uint32_t enospcLogCount = 0;
+        uint32_t count = ++enospcLogCount;
+        if (count <= 10 || (count & 63) == 0) {
+            XYLog("%s: iwm_send_cmd ENOSPC #%u cmd=0x%x idx=%d queued=%d pending=%d waiting=%d\n",
+                  DEVNAME(sc), count, code, idx, ring->queued,
+                  ring->data[idx].commandPending ? 1 : 0,
+                  ring->data[idx].commandWaiting ? 1 : 0);
+        }
         return ENOSPC;
+    }
     if (async && (hcmd->flags & IWM_CMD_WANT_RESP))
         return EINVAL;
 #endif
@@ -687,6 +719,18 @@ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
         if (epoch != dmaEpoch || generation != sc->sc_generation)
             return ENXIO;
         txdata->commandWaiting = false;
+        if (err && txdata->commandPending) {
+            txdata->commandPending = false;
+            if (txdata->m != NULL) {
+                mbuf_t stale_m = txdata->m;
+                txdata->m = NULL;
+                mbuf_freem(stale_m);
+            }
+            if (ring->queued > 0 && --ring->queued == 0) {
+                if (sc->sc_device_family == IWM_DEVICE_FAMILY_7000)
+                    iwm_nic_unlock(sc);
+            }
+        }
         if (!err) {
             hcmd->resp_pkt = reinterpret_cast<iwm_rx_packet *>(sc->sc_cmd_resp_pkt[idx]);
             sc->sc_cmd_resp_pkt[idx] = nullptr;

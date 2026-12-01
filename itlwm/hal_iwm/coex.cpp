@@ -25,6 +25,8 @@
 uint16_t ItlIwm::
 iwm_coex_agg_time_limit(struct iwm_softc *sc, struct ieee80211_node *ni)
 {
+    if (ni && ni->ni_chan && IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
+        return LINK_QUAL_AGG_TIME_LIMIT_BT_ACT;
     return LINK_QUAL_AGG_TIME_LIMIT_DEF;
 }
 
@@ -86,6 +88,10 @@ iwm_coex_is_ant_avail(struct iwm_softc *sc, u8 ant)
     return le32_to_cpu(mvm->last_bt_notif.bt_activity_grading) <
                 BT_HIGH_TRAFFIC;
 #else
+    struct ieee80211_node *ni = sc->sc_ic.ic_bss;
+    if (ni && ni->ni_chan && IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) &&
+        sc->non_shared_ant != 0)
+        return false;
     return true;
 #endif
 }
@@ -115,6 +121,8 @@ iwm_coex_is_mimo_allowed(struct iwm_softc *sc, struct ieee80211_node *ni)
     lut_type = iwl_get_coex_type(mvm, mvmsta->vif);
     return lut_type != BT_COEX_LOOSE_LUT;
 #else
+    if (ni && ni->ni_chan && IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
+        return false;
     return true;
 #endif
 }
@@ -128,7 +136,7 @@ iwm_coex_is_tpc_allowed(struct iwm_softc *mvm, bool is5G)
 #ifdef notyet_coex
     return le32_to_cpu(mvm->last_bt_notif.bt_activity_grading) >= BT_LOW_TRAFFIC;
 #else
-    return false;
+    return true;
 #endif
 }
 

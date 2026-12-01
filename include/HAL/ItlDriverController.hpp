@@ -20,6 +20,8 @@ class ItlDriverController {
 public:
     
     virtual void clearScanningFlags() = 0;
+    virtual bool isScanning() = 0;
+    virtual int abortScan() { return 0; }
     
     virtual IOReturn setMulticastList(IOEthernetAddress *addr, int count) = 0;
 };

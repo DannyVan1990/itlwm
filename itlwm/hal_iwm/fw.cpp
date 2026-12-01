@@ -614,6 +614,16 @@ iwm_read_firmware(struct iwm_softc *sc, enum iwm_ucode_type ucode_type)
     _KASSERT(err == 0);
     
 parse_out:
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    if (err == 0) {
+        XYLog("%s: scan diag: firmware=%s scan_channels=%u UMAC_SCAN=%d\n",
+              DEVNAME(sc), sc->sc_fwver,
+              sc->sc_capa_n_scan_channels,
+              isset(sc->sc_enabled_capa,
+                    IWM_UCODE_TLV_CAPA_UMAC_SCAN) ? 1 : 0);
+    }
+#endif
+
     if (err) {
         XYLog("%s: firmware parse error %d, "
               "section type %d\n", DEVNAME(sc), err, tlv_type);

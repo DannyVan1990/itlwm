@@ -999,6 +999,7 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
                      m, BPF_DIRECTION_IN);
     }
 #endif
+    ++sc->sc_ic.ic_wcl_diag_rx_frame;
     ieee80211_inputm(IC2IFP(ic), m, ni, rxi, ml);
     ieee80211_release_node(ic, ni);
 }
@@ -2512,8 +2513,11 @@ iwm_run(struct iwm_softc *sc)
     if ((ic->ic_opmode == IEEE80211_M_MONITOR ||
          (in->in_ni.ni_flags & IEEE80211_NODE_HT) ||
          (in->in_ni.ni_flags & IEEE80211_NODE_VHT))) {
+        uint8_t chains_static = 1;
+        uint8_t chains_dynamic = (in->in_ni.ni_chan &&
+                                  IEEE80211_IS_CHAN_2GHZ(in->in_ni.ni_chan)) ? 1 : chains;
         err = iwm_phy_ctxt_update(sc, &sc->sc_phyctxt[0], in->in_ni.ni_chan,
-                               chains, chains, 0);
+                               chains_static, chains_dynamic, 0);
         if (err) {
             XYLog("%s: failed to update PHY\n",
                   DEVNAME(sc));
@@ -3071,6 +3075,7 @@ iwm_newstate_task(void *psc)
     enum ieee80211_state ostate = ic->ic_state;
     int arg = sc->ns_arg;
     int err = 0, s = splnet();
+    XYLog("%s: NEWSTATE enter sc=%p ostate=%d nstate=%d flags=0x%x\n", DEVNAME(sc), (void*)sc, ostate, nstate, sc->sc_flags);
     
     if (sc->sc_flags & IWM_FLAG_SHUTDOWN) {
         /* iwm_stop() is waiting for us. */
@@ -3203,6 +3208,11 @@ iwm_endscan(struct iwm_softc *sc)
 {
     struct ieee80211_node *ni, *nextbs;
     struct ieee80211com *ic = &sc->sc_ic;
+    XYLog("WCLSCAN state: point=iwm_endscan flags=0x%x scanning=%d bgscan=%d requested=%d\n",
+          unsigned(sc->sc_flags),
+          (sc->sc_flags & IWM_FLAG_SCANNING) ? 1 : 0,
+          (sc->sc_flags & IWM_FLAG_BGSCAN) ? 1 : 0,
+          ic->ic_wcl_scan_requested ? 1 : 0);
     
 //    ni = RB_MIN(ieee80211_tree, &ic->ic_tree);
 //    for (; ni != NULL; ni = nextbs) {
@@ -3210,10 +3220,33 @@ iwm_endscan(struct iwm_softc *sc)
 //        XYLog("%s scan_result ssid=%s, bssid=%s, ni_rsnciphers=%d, ni_rsncipher=%d, ni_rsngroupmgmtcipher=%d, ni_rsngroupcipher=%d, ni_rssi=%d,  ni_capinfo=%d, ni_intval=%d, ni_rsnakms=%d, ni_supported_rsnakms=%d, ni_rsnprotos=%d, ni_supported_rsnprotos=%d, ni_rstamp=%d\n", __FUNCTION__, ni->ni_essid, ether_sprintf(ni->ni_bssid), ni->ni_rsnciphers, ni->ni_rsncipher, ni->ni_rsngroupmgmtcipher, ni->ni_rsngroupcipher, ni->ni_rssi, ni->ni_capinfo, ni->ni_intval, ni->ni_rsnakms, ni->ni_supported_rsnakms, ni->ni_rsnprotos, ni->ni_supported_rsnprotos, ni->ni_rstamp);
 //    }
     
+    XYLog("%s: ENDSCAN enter sc=%p flags=0x%x\n", DEVNAME(sc), (void*)sc, sc->sc_flags);
     if ((sc->sc_flags & (IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN)) == 0)
         return;
     
+    
+    int tree_count = 0;
+
+    XYLog("%s scan_tree_begin ic_nnodes=%u\n",
+          __FUNCTION__, (unsigned int)ic->ic_nnodes);
+
+    ni = RB_MIN(ieee80211_tree, &ic->ic_tree);
+    for (; ni != NULL; ni = nextbs) {
+        nextbs = RB_NEXT(ieee80211_tree, &ic->ic_tree, ni);
+        tree_count++;
+
+        XYLog("%s scan_node ssid=%.*s bssid=%s rssi=%d freq_mhz=%d inact=%d refcnt=%d\n",
+              __FUNCTION__, (int)ni->ni_esslen, ni->ni_essid,
+              ether_sprintf(ni->ni_bssid), ni->ni_rssi,
+              ni->ni_chan ? ni->ni_chan->ic_freq : 0,
+              ni->ni_inact, ni->ni_refcnt);
+    }
+
+    XYLog("%s scan_tree_end ic_nnodes=%u tree_count=%d\n",
+          __FUNCTION__, (unsigned int)ic->ic_nnodes, tree_count);
+
     sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+    XYLog("%s: ENDSCAN cleared sc=%p flags=0x%x\n", DEVNAME(sc), (void*)sc, sc->sc_flags);
     ieee80211_end_scan(&ic->ic_if);
 }
 
@@ -5121,8 +5154,11 @@ iwm_chan_ctxt_task(void *arg)
     }
     
     int chains = that->iwm_mimo_enabled(sc) ? 2 : 1;
+    uint8_t chains_static = 1;
+    uint8_t chains_dynamic = (in->in_ni.ni_chan &&
+                              IEEE80211_IS_CHAN_2GHZ(in->in_ni.ni_chan)) ? 1 : chains;
     err = that->iwm_phy_ctxt_update(sc, in->in_phyctxt, in->in_ni.ni_chan,
-                                 chains, chains, 0);
+                                 chains_static, chains_dynamic, 0);
     if (err) {
         XYLog("%s: failed to update PHY\n",
               __FUNCTION__);

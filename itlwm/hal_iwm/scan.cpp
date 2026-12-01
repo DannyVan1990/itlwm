@@ -405,10 +405,12 @@ iwm_lmac_scan(struct iwm_softc *sc, int bgscan)
     hcmd.flags |= async ? IWM_CMD_ASYNC : 0;
     
     /* These timings correspond to iwlwifi's UNASSOC scan. */
+    uint8_t passiveDwell = 110;
+    uint8_t extendedDwell = 90;
     req->active_dwell = 10;
-    req->passive_dwell = 110;
+    req->passive_dwell = passiveDwell;
     req->fragmented_dwell = 44;
-    req->extended_dwell = 90;
+    req->extended_dwell = extendedDwell;
     if (bgscan) {
         req->max_out_time = htole32(120);
         req->suspend_time = htole32(120);
@@ -679,6 +681,8 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
     hcmd.data[0] = (void *)req;
     hcmd.flags |= async ? IWM_CMD_ASYNC : 0;
     
+    uint8_t umacPassiveDwell = 110;
+    uint8_t umacExtendedDwell = 90;
     if (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_ADAPTIVE_DWELL)) {
         req->v7.adwell_default_n_aps_social =
         IWM_SCAN_ADWELL_DEFAULT_N_APS_SOCIAL;
@@ -699,18 +703,18 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
         if (isset(sc->sc_ucode_api,
                   IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2)) {
             req->v8.active_dwell[IWM_SCAN_LB_LMAC_IDX] = 10;
-            req->v8.passive_dwell[IWM_SCAN_LB_LMAC_IDX] = 110;
+            req->v8.passive_dwell[IWM_SCAN_LB_LMAC_IDX] = umacPassiveDwell;
         } else {
             req->v7.active_dwell = 10;
-            req->v7.passive_dwell = 110;
+            req->v7.passive_dwell = umacPassiveDwell;
             req->v7.fragmented_dwell = 44;
         }
     } else {
         /* These timings correspond to iwlwifi's UNASSOC scan. */
         req->v1.active_dwell = 10;
-        req->v1.passive_dwell = 110;
+        req->v1.passive_dwell = umacPassiveDwell;
         req->v1.fragmented_dwell = 44;
-        req->v1.extended_dwell = 90;
+        req->v1.extended_dwell = umacExtendedDwell;
 
         req->v1.scan_priority = htole32(IWM_SCAN_PRIORITY_HIGH);
     }
@@ -814,7 +818,23 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
     tail->schedule[0].interval = 0;
     tail->schedule[0].iter_count = 1;
     
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    XYLog("%s: scan diag: UMAC channels=%u capability=%u active=%d bgscan=%d firmware=%s\n",
+          DEVNAME(sc), chanparam->count, sc->sc_capa_n_scan_channels,
+          scanActive ? 1 : 0, bgscan, sc->sc_fwver);
+
+    struct iwm_scan_channel_cfg_umac *diag_chan =
+        (struct iwm_scan_channel_cfg_umac *)cmd_data;
+    for (uint8_t diag_i = 0; diag_i < chanparam->count; diag_i++) {
+        XYLog("%s: scan diag: channel[%u]=%u\n",
+              DEVNAME(sc), diag_i, diag_chan[diag_i].channel_num);
+    }
+#endif
+
     err = iwm_send_cmd(sc, &hcmd);
+#ifdef ITLWM_SCAN_DIAG_VERBOSE
+    XYLog("%s: scan diag: iwm_send_cmd result=%d\n", DEVNAME(sc), err);
+#endif
     ::free(req);
     return err;
 }
@@ -946,6 +966,11 @@ iwm_scan(struct iwm_softc *sc)
 {
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
+    XYLog("WCLSCAN state: point=iwm_scan flags=0x%x scanning=%d bgscan=%d requested=%d\n",
+          unsigned(sc->sc_flags),
+          (sc->sc_flags & IWM_FLAG_SCANNING) ? 1 : 0,
+          (sc->sc_flags & IWM_FLAG_BGSCAN) ? 1 : 0,
+          ic->ic_wcl_scan_requested ? 1 : 0);
     struct _ifnet *ifp = IC2IFP(ic);
     int err;
     

@@ -127,6 +127,8 @@ void AirportItlwm::fakeScanDone(OSObject *owner, IOTimerEventSource *sender)
     UInt32 msg = 0;
 #endif
     AirportItlwm *that = (AirportItlwm *)owner;
+    XYLog("%s diag: fake scan done timer fired netif=%p\n",
+          __FUNCTION__, that->fNetIf);
 #ifdef AIRPORT_WCL
     if (that->fNetIf)
         static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->completeWCLScan();
@@ -1139,6 +1141,8 @@ setPOWER(OSObject *object,
             changePowerStateToPriv(kPowerStateOn);
             if (!isRunning)
                 enableAdapter(bsdInterface);
+            else if (bsdInterface && bsdInterface->getIfnet())
+                ifnet_set_flags(bsdInterface->getIfnet(), IFF_RUNNING, IFF_RUNNING);
         }
         power_state = (pd->power_state[0]);
     }
@@ -1199,6 +1203,8 @@ IOReturn AirportItlwm::enableAdapter(IONetworkInterface *netif)
     IOReturn status = fHalService->enable(netif);
     if (status != kIOReturnSuccess)
         return status;
+    if (bsdInterface && bsdInterface->getIfnet())
+        ifnet_set_flags(bsdInterface->getIfnet(), IFF_RUNNING, IFF_RUNNING);
 #else
     fHalService->enable(netif);
 #endif
@@ -1212,6 +1218,10 @@ void AirportItlwm::disableAdapter(IONetworkInterface *netif)
     watchdogTimer->cancelTimeout();
     watchdogTimer->disable();
     fHalService->disable(netif);
+#ifdef AIRPORT_WCL
+    if (bsdInterface && bsdInterface->getIfnet())
+        ifnet_set_flags(bsdInterface->getIfnet(), 0, IFF_RUNNING);
+#endif
 }
 
 IOReturn AirportItlwm::

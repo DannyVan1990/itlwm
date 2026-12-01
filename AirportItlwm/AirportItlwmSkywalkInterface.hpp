@@ -442,15 +442,31 @@ private:
     IOReturn abortWCLJoin();
     IOReturn leaveWCLNetwork();
     void finishWCLScan(IOReturn);
+    bool recoverStaleWCLScan(struct ieee80211com *ic);
     void finishWCLJoin(uint16_t, uint16_t, IOReturn);
     void publishWCLBeacon(const ieee80211_node *, const uint8_t *, size_t);
     IOTimerEventSource *joinTimer;
     uint8_t joinBSSID[6];
-    bool scanPending;
-    bool scanCompleted;
-    bool scanSkipCompletion;
-    bool wclBssValid;
-    bool wclLinkIndicated;
+    bool scanPending = false;
+    bool scanCompleted = false;
+    bool scanSkipCompletion = false;
+    uint64_t scanStartTimeNs = 0;
+
+    // Per-scan WCL diagnostic counters.
+    uint32_t scanDiagBeaconEvents = 0;
+    uint32_t scanDiagPublished = 0;
+    uint32_t scanDiagDropNode = 0;
+    uint32_t scanDiagDropSSID = 0;
+    uint32_t scanDiagDropIE = 0;
+    uint32_t scanDiagDropChannel = 0;
+    uint32_t scanDiagDropChannelRange = 0;
+    uint32_t scanDiagDropAlloc = 0;
+    uint32_t scanDiagPostOK = 0;
+    uint32_t scanDiagPostFail = 0;
+    uint32_t scanDiagSequence = 0;
+    uint32_t scanDiagPayloadSamples = 0;
+    bool wclBssValid = false;
+    bool wclLinkIndicated = false;
     uint8_t wclBssInfo[sizeof(AirportWCL::BeaconMetadata) + 0x800];
     uint8_t wclBeaconInfo[0x808] = {};
     uint32_t wclAssociatedBeacons = 0;
@@ -458,14 +474,14 @@ private:
     uint32_t wclLqmReportedBeacons = 0;
     int wclReportedLinkQuality = -2;
     ifnet_t wclLinkQualityInterface = nullptr;
-    bool joinPending;
+    bool joinPending = false;
     bool joinDeferred = false;
     AirportWCL::JoinRequest deferredJoin = {};
-    bool assocNotified;
-    bool firstBeaconNotified;
-    bool portAuthorized;
+    bool assocNotified = false;
+    bool firstBeaconNotified = false;
+    bool portAuthorized = false;
     uint8_t wclPermanentMAC[6] = {};
-    bool wclStopping;
+    bool wclStopping = false;
 #endif
 
 private:
@@ -473,9 +489,9 @@ private:
     ItlHalService *fHalService;
     
     //IO80211
-    struct ieee80211_node *fNextNodeToSend;
+    struct ieee80211_node *fNextNodeToSend = nullptr;
     IOTimerEventSource *scanSource;
-    bool fScanResultWrapping;
+    bool fScanResultWrapping = false;
     
     u_int32_t current_authtype_lower;
     u_int32_t current_authtype_upper;
